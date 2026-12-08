@@ -278,6 +278,14 @@ fn sweep_rust_target_group(r: &Run, consumers: &[&Consumer]) -> Vec<Row> {
     // stop reclaiming early against a deficit that a disabled consumer will never actually relieve.
     let freed_phase1_real: u64 = groups.iter().filter(|g| g.c.enabled()).map(|g| g.freed).sum();
     let still_below = r.free.map_or(false, |f| f.saturating_add(freed_phase1_real) < r.floor);
+    // Display-only: what a disabled (report-only) consumer's leftover items would total if the floor
+    // check ran against them too. Never added to freed_running or the phase-2 pool below - a disabled
+    // consumer deletes nothing, live or not - this exists purely so a week of dry-run reports gives an
+    // operator a real number to judge a flip by, instead of always reading "0 deleted" regardless of
+    // how much is actually sitting there eligible.
+    let eligible_under_floor: Vec<u64> = groups.iter().map(|g| {
+        if still_below && !g.c.enabled() { g.leftover.iter().map(|(_, b, _)| *b).sum() } else { 0 }
+    }).collect();
     if still_below {
         // (group_idx, bytes, newest, path), oldest first across every ENABLED group only.
         let mut pool: Vec<(usize, u64, SystemTime, PathBuf)> = groups.iter().enumerate()
@@ -301,14 +309,18 @@ fn sweep_rust_target_group(r: &Run, consumers: &[&Consumer]) -> Vec<Row> {
             freed_running += b;
         }
     }
-    groups.into_iter().map(|g| {
+    groups.into_iter().enumerate().map(|(gi, g)| {
         let over = g.total > g.budget || g.done > 0;
-        let action = if !over {
+        let mut action = if !over {
             format!("{} targets", g.found)
         } else {
             let verb = if r.cfg.live() && g.c.enabled() { "deleted" } else { "would delete" };
             format!("{} targets; {} {} ({} GB)", g.found, verb, g.done, gb(g.freed))
         };
+        let eligible = eligible_under_floor[gi];
+        if eligible > 0 {
+            action.push_str(&format!("; eligible under floor: {} GB (report-only, not deleted)", gb(eligible)));
+        }
         Row { name: g.c.name.clone(), kind: "rust-target".into(), enabled: g.c.enabled(), size: g.total, budget: g.budget, action }
     }).collect()
 }
@@ -658,6 +670,28 @@ mod tests {
         let r = Run { cfg: &cfg, free: None, floor: 0, now: SystemTime::now() };
         let _ = sweep_rust_target_group(&r, &consumers);
         assert!(old.exists(), "unknown free space must never trigger a phase-2 delete");
+    }
+
+    #[test]
+    fn disabled_group_reports_eligible_under_floor_but_deletes_nothing() {
+        let d = tmp("eligiblereport");
+        let dis_root = d.join("dis");
+        fs::create_dir_all(&dis_root).unwrap();
+        let old = mk_target(&dis_root, "old", 64);
+        ageall(&old, 500);
+        let (old_bytes, _) = tree_stats(&old);
+
+        let cfg = group_cfg(&d, &[("dis", &dis_root, false)]);
+        let consumers: Vec<&Consumer> = cfg.consumers.iter().collect();
+        let r = Run { cfg: &cfg, free: Some(0), floor: old_bytes, now: SystemTime::now() };
+        let rows = sweep_rust_target_group(&r, &consumers);
+
+        assert!(old.exists(), "a disabled consumer's item is never deleted, floor or no floor");
+        assert!(
+            rows[0].action.contains("eligible under floor"),
+            "the report must say what enabling it would free, action was: {}",
+            rows[0].action
+        );
     }
 
     #[test]
