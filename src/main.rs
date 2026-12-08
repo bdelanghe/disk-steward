@@ -211,7 +211,22 @@ struct Run<'a> {
     now: SystemTime,
 }
 
-fn sweep_targets(r: &Run, c: &Consumer) -> Row {
+/// One rust-target consumer's state across the two reclaim phases (see `sweep_rust_target_group`).
+struct TargetGroup<'c> {
+    c: &'c Consumer,
+    budget: u64,
+    found: usize,
+    total: u64,
+    /// Oldest-first, already past the age/lsof filters: still-deletable candidates after phase 1 (budget-only trim).
+    leftover: Vec<(PathBuf, u64, SystemTime)>,
+    done: usize,
+    freed: u64,
+}
+
+/// Phase 1: each consumer, independently, trims its own items down to its own `budget_gb` (oldest first,
+/// skipping anything younger than `min_age_hours` or with an open fd). The capacity line plays no part here:
+/// a consumer under its own budget is left alone even while the whole disk is below the floor.
+fn budget_trim<'c>(r: &Run, c: &'c Consumer) -> TargetGroup<'c> {
     let roots = c.list("roots");
     let exclude = c.list("exclude");
     let budget = c.n("budget_gb", 60) * GB;
@@ -222,35 +237,80 @@ fn sweep_targets(r: &Run, c: &Consumer) -> Row {
         find_targets(Path::new(root), c.n("depth", 5) as u32, &exclude, &mut found);
     }
     let mut items: Vec<(PathBuf, u64, SystemTime)> = found.into_iter().map(|p| { let (b, t) = tree_stats(&p); (p, b, t) }).collect();
+    let found_n = items.len();
     let total: u64 = items.iter().map(|i| i.1).sum();
-    let over = total > budget || r.free.map_or(false, |f| f < r.floor);
-    let mut action = format!("{} targets", items.len());
-    if over {
-        items.sort_by_key(|i| i.2); // oldest first
-        let mut cur = total;
-        let mut done = 0;
-        let mut freed = 0u64;
-        for (p, b, newest) in &items {
-            if cur <= budget && r.free.map_or(true, |f| f.saturating_add(freed) >= r.floor) {
+    items.sort_by_key(|i| i.2); // oldest first
+    // Age/lsof are checked once, up front: mtime only moves forward during one run, so once an item is too
+    // young everything after it (oldest-first) is too young as well.
+    let eligible: Vec<(PathBuf, u64, SystemTime)> = items.into_iter().filter(|(p, _, newest)| {
+        r.now.duration_since(*newest).unwrap_or(Duration::ZERO) >= min_age && !has_open_files(p, &lsof)
+    }).collect();
+    let mut cur = total;
+    let mut done = 0usize;
+    let mut freed = 0u64;
+    let mut i = 0;
+    while i < eligible.len() && cur > budget {
+        let (_, b, _) = &eligible[i];
+        cur -= b;
+        freed += b;
+        done += 1;
+        i += 1;
+    }
+    let live_here = r.cfg.live() && c.enabled();
+    if live_here {
+        for (p, _, _) in &eligible[..done] {
+            let _ = fs::remove_dir_all(p);
+        }
+    }
+    TargetGroup { c, budget, found: found_n, total, leftover: eligible[done..].to_vec(), done, freed }
+}
+
+/// Phase 2: ONLY if free space is still projected below the floor after every consumer's own budget trim,
+/// pool every consumer's remaining eligible items (phase 1's leftovers) into one list and delete oldest
+/// first ACROSS consumers, stopping as soon as the floor is satisfied. This is what makes the steward act
+/// on the capacity line rather than just on per-consumer budgets: without it, a consumer visited first could
+/// drain itself completely while a sibling consumer still holds older, safer-to-delete data untouched.
+fn sweep_rust_target_group(r: &Run, consumers: &[&Consumer]) -> Vec<Row> {
+    let mut groups: Vec<TargetGroup> = consumers.iter().map(|c| budget_trim(r, c)).collect();
+    // Only consumers the operator has actually enabled can change real free space once `mode=live`.
+    // A report-only (disabled) consumer's phase-1 numbers are for display ("would delete") only: they
+    // must never count toward the floor check or feed the phase-2 pool, or an enabled sibling could
+    // stop reclaiming early against a deficit that a disabled consumer will never actually relieve.
+    let freed_phase1_real: u64 = groups.iter().filter(|g| g.c.enabled()).map(|g| g.freed).sum();
+    let still_below = r.free.map_or(false, |f| f.saturating_add(freed_phase1_real) < r.floor);
+    if still_below {
+        // (group_idx, bytes, newest, path), oldest first across every ENABLED group only.
+        let mut pool: Vec<(usize, u64, SystemTime, PathBuf)> = groups.iter().enumerate()
+            .filter(|(_, g)| g.c.enabled())
+            .flat_map(|(gi, g)| g.leftover.iter().map(move |(p, b, t)| (gi, *b, *t, p.clone())))
+            .collect();
+        pool.sort_by_key(|(_, _, t, _)| *t);
+        let mut freed_running = freed_phase1_real;
+        for (gi, b, _, p) in &pool {
+            if r.free.map_or(true, |f| f.saturating_add(freed_running) >= r.floor) {
                 break;
             }
-            let age = r.now.duration_since(*newest).unwrap_or(Duration::ZERO);
-            if age < min_age || has_open_files(p, &lsof) {
-                continue;
-            }
-            if r.cfg.live() && c.enabled() {
+            let g = &mut groups[*gi];
+            if r.cfg.live() {
                 if fs::remove_dir_all(p).is_err() {
                     continue;
                 }
             }
-            cur -= b;
-            freed += b;
-            done += 1;
+            g.done += 1;
+            g.freed += b;
+            freed_running += b;
         }
-        let verb = if r.cfg.live() && c.enabled() { "deleted" } else { "would delete" };
-        action = format!("{}; {} {} ({} GB)", action, verb, done, gb(freed));
     }
-    Row { name: c.name.clone(), kind: "rust-target".into(), enabled: c.enabled(), size: total, budget, action }
+    groups.into_iter().map(|g| {
+        let over = g.total > g.budget || g.done > 0;
+        let action = if !over {
+            format!("{} targets", g.found)
+        } else {
+            let verb = if r.cfg.live() && g.c.enabled() { "deleted" } else { "would delete" };
+            format!("{} targets; {} {} ({} GB)", g.found, verb, g.done, gb(g.freed))
+        };
+        Row { name: g.c.name.clone(), kind: "rust-target".into(), enabled: g.c.enabled(), size: g.total, budget: g.budget, action }
+    }).collect()
 }
 
 fn sweep_logs(r: &Run, c: &Consumer) -> Row {
@@ -371,10 +431,16 @@ fn run_cfg(cfg: &Config) -> (String, bool) {
     let order = ["logs", "rust-target", "age-files", "watch", "nix-gc"];
     let mut rows = Vec::new();
     for kind in order {
+        if kind == "rust-target" {
+            // All rust-target consumers are reclaimed as one group: a per-consumer budget trim first, then,
+            // only if still below the floor, one oldest-first pass across every consumer together.
+            let group: Vec<&Consumer> = cfg.consumers.iter().filter(|c| c.s("kind") == Some(kind)).collect();
+            rows.extend(sweep_rust_target_group(&r, &group));
+            continue;
+        }
         for c in cfg.consumers.iter().filter(|c| c.s("kind") == Some(kind)) {
             rows.push(match kind {
                 "logs" => sweep_logs(&r, c),
-                "rust-target" => sweep_targets(&r, c),
                 "age-files" => sweep_age(&r, c),
                 "watch" => watch(c),
                 _ => { let f = free_bytes(vol).or(free0); nix_gc(&r, c, f) }
@@ -513,6 +579,85 @@ mod tests {
         c.global.insert("lsof".into(), "echo".into()); // prints args, non-empty stdout = "open"
         let _ = run_cfg(&c);
         assert!(t.exists());
+    }
+
+    /// Builds a Config with N rust-target consumers (name, root, enabled) under one live/lsof-true global
+    /// section, and a Run with a pinned `free` instead of the real volume's df (which moves while other
+    /// work runs on this machine) so the floor math is deterministic.
+    fn group_cfg(d: &Path, consumers: &[(&str, &Path, bool)]) -> Config {
+        let mut text = format!("mode=live\nlsof=true\nstate_dir={}/state\n", d.display());
+        for (name, root, enabled) in consumers {
+            text.push_str(&format!(
+                "[consumer {}]\nkind=rust-target\nenabled={}\nroots={}\nbudget_gb=1000\nmin_age_hours=24\n",
+                name, enabled, root.display()
+            ));
+        }
+        parse_config(&text)
+    }
+
+    #[test]
+    fn phase2_pool_excludes_disabled_consumers() {
+        // Reproduces the real failure: a disabled (report-only) consumer holding the OLDER item must
+        // never let an enabled sibling's phase-2 reclaim stop early. Only the enabled consumer's item
+        // may be deleted; the disabled consumer's item must survive untouched either way.
+        let d = tmp("mixpool");
+        let en_root = d.join("en");
+        let dis_root = d.join("dis");
+        fs::create_dir_all(&en_root).unwrap();
+        fs::create_dir_all(&dis_root).unwrap();
+        let newer = mk_target(&en_root, "newer", 64);
+        ageall(&newer, 48);
+        let older = mk_target(&dis_root, "older", 500 * 3); // bigger so the floor check is unambiguous
+        ageall(&older, 500);
+        let (newer_bytes, _) = tree_stats(&newer);
+
+        let cfg = group_cfg(&d, &[("en", &en_root, true), ("dis", &dis_root, false)]);
+        let consumers: Vec<&Consumer> = cfg.consumers.iter().collect();
+        // free=0, floor=newer_bytes: satisfiable only by deleting the enabled consumer's own item.
+        let r = Run { cfg: &cfg, free: Some(0), floor: newer_bytes, now: SystemTime::now() };
+        let _ = sweep_rust_target_group(&r, &consumers);
+
+        assert!(!newer.exists(), "enabled consumer's item must be deleted to actually relieve the floor");
+        assert!(older.exists(), "disabled consumer's item must never be touched, old or not");
+    }
+
+    #[test]
+    fn phase2_reclaims_oldest_across_consumers_not_by_declaration_order() {
+        // Two enabled consumers; the OLDER item sits in the consumer declared (and iterated) second.
+        // Only it should go: that proves the pool orders by age globally, not by consumer order.
+        let d = tmp("globalorder");
+        let a_root = d.join("a");
+        let b_root = d.join("b");
+        fs::create_dir_all(&a_root).unwrap();
+        fs::create_dir_all(&b_root).unwrap();
+        let a_newer = mk_target(&a_root, "a_newer", 64);
+        ageall(&a_newer, 48);
+        let b_older = mk_target(&b_root, "b_older", 64);
+        ageall(&b_older, 500);
+        let (b_older_bytes, _) = tree_stats(&b_older);
+
+        let cfg = group_cfg(&d, &[("a", &a_root, true), ("b", &b_root, true)]);
+        let consumers: Vec<&Consumer> = cfg.consumers.iter().collect();
+        let r = Run { cfg: &cfg, free: Some(0), floor: b_older_bytes, now: SystemTime::now() };
+        let _ = sweep_rust_target_group(&r, &consumers);
+
+        assert!(!b_older.exists(), "the globally oldest item must go first, even from the 2nd consumer");
+        assert!(a_newer.exists(), "the newer item in the 1st-declared consumer must be left alone");
+    }
+
+    #[test]
+    fn unknown_free_space_runs_no_phase2_deletions() {
+        let d = tmp("unknownfree");
+        let root = d.join("rt");
+        fs::create_dir_all(&root).unwrap();
+        let old = mk_target(&root, "old", 64);
+        ageall(&old, 500);
+        let cfg = group_cfg(&d, &[("rt", &root, true)]);
+        let consumers: Vec<&Consumer> = cfg.consumers.iter().collect();
+        // free unmeasurable: phase 2 must not run at all, regardless of how low the floor is.
+        let r = Run { cfg: &cfg, free: None, floor: 0, now: SystemTime::now() };
+        let _ = sweep_rust_target_group(&r, &consumers);
+        assert!(old.exists(), "unknown free space must never trigger a phase-2 delete");
     }
 
     #[test]
