@@ -341,12 +341,35 @@ fn sweep_logs(r: &Run, c: &Consumer) -> Row {
     Row { name: c.name.clone(), kind: "logs".into(), enabled: c.enabled(), size, budget: rotate, action }
 }
 
+/// Is `d` the top of git's own data or of a checkout: a `.git` dir, a dir holding a `.git` entry (a dir, or the
+/// file a linked worktree or submodule has; a dangling symlink counts), or a bare repo (HEAD, objects/, refs/)?
+fn git_top(d: &Path) -> bool {
+    d.file_name().map_or(false, |n| n == ".git")
+        || fs::symlink_metadata(d.join(".git")).is_ok()
+        || (d.join("HEAD").is_file() && d.join("objects").is_dir() && d.join("refs").is_dir())
+}
+
+/// Why an age-files `path` must not be swept at all, if it must not: it cannot be resolved, or it resolves to a
+/// place at or inside a git checkout, a `.git` dir or a bare repo. Looks at the real path, so a symlink into a
+/// checkout is caught, and at every ancestor, so a subdir of a checkout is too.
+fn age_path_refusal(path: &str) -> Option<String> {
+    let real = match fs::canonicalize(path) { Ok(p) => p, Err(e) => return Some(format!("path cannot be resolved ({})", e)) };
+    real.ancestors().find(|a| git_top(a)).map(|a| format!("path is in a git repo ({})", a.display()))
+}
+
 fn sweep_age(r: &Run, c: &Consumer) -> Row {
     let max_age = Duration::from_secs(c.n("max_age_days", 7) * 86400);
     let live = r.cfg.live() && c.enabled();
     let (mut size, mut old, mut oldb, mut gone) = (0u64, 0u64, 0u64, 0u64);
-    let mut stack = vec![PathBuf::from(c.s("path").unwrap_or(""))];
+    let path = c.s("path").unwrap_or("");
+    // Refuse the whole consumer, live or not, when the path itself sits in a repo: nothing under it is safe to age out.
+    if let Some(why) = age_path_refusal(path) {
+        return Row { name: c.name.clone(), kind: "age-files".into(), enabled: c.enabled(), size: 0, budget: c.n("budget_gb", 0) * GB, action: format!("refused, nothing deleted: {}", why) };
+    }
+    let mut stack = vec![PathBuf::from(path)];
     while let Some(d) = stack.pop() {
+        // Never walk into a git checkout, a .git dir or a bare repo: deleting old objects corrupts the repo.
+        if git_top(&d) { continue; }
         let rd = match fs::read_dir(&d) { Ok(r) => r, Err(_) => continue };
         for e in rd.flatten() {
             let md = match fs::symlink_metadata(e.path()) { Ok(m) => m, Err(_) => continue };
@@ -730,6 +753,108 @@ mod tests {
         let c = parse_config(&format!("mode=live\nstate_dir={}/st\n[consumer cap]\nkind=age-files\nenabled=true\npath={}\nmax_age_days=7\n", d.display(), d.display()));
         let _ = run_cfg(&c);
         assert!(!f.exists());
+    }
+
+    #[test]
+    fn age_files_never_touch_git_checkouts() {
+        let d = tmp("agegit");
+        let repo = d.join("repo");
+        fs::create_dir_all(repo.join(".git/objects")).unwrap();
+        let obj = repo.join(".git/objects/pack");
+        let tracked = repo.join("tracked.txt");
+        let loose = d.join("old.json");
+        for f in [&obj, &tracked, &loose] {
+            fs::write(f, "x").unwrap();
+            age(f, 24 * 30);
+        }
+        let c = parse_config(&format!("mode=live\nstate_dir={}/st\n[consumer cap]\nkind=age-files\nenabled=true\npath={}\nmax_age_days=7\n", d.display(), d.display()));
+        let _ = run_cfg(&c);
+        assert!(!loose.exists(), "an old file outside a checkout still goes");
+        assert!(obj.exists() && tracked.exists(), "a dir holding .git must stay whole");
+    }
+
+    /// An enabled, live age-files consumer over `path`: the row it reports.
+    fn age_live(d: &Path, path: &Path) -> String {
+        let c = parse_config(&format!("mode=live\nstate_dir={}/st\n[consumer cap]\nkind=age-files\nenabled=true\npath={}\nmax_age_days=7\n", d.display(), path.display()));
+        run_cfg(&c).0
+    }
+    fn old_file(p: &Path) {
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, "x").unwrap();
+        age(p, 24 * 30);
+    }
+
+    #[test]
+    fn age_files_refuse_a_path_inside_a_checkout() {
+        let d = tmp("agesub");
+        let repo = d.join("repo");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        let tracked = repo.join("sub/deep/tracked.txt");
+        old_file(&tracked);
+        let t = age_live(&d, &repo.join("sub"));
+        assert!(tracked.exists(), "an old tracked file under a subdir of a checkout must stay");
+        assert!(t.contains("refused") && t.contains("nothing deleted"), "{}", t);
+    }
+
+    #[test]
+    fn age_files_refuse_a_path_inside_a_git_dir() {
+        let d = tmp("ageobj");
+        let obj = d.join("repo/.git/objects/pack/p.pack");
+        old_file(&obj);
+        let t = age_live(&d, &d.join("repo/.git/objects"));
+        assert!(obj.exists(), "an old object must stay when the path is inside .git");
+        assert!(t.contains("refused"), "{}", t);
+        // a symlink that resolves into the checkout is refused the same way
+        let link = d.join("link");
+        std::os::unix::fs::symlink(d.join("repo/.git/objects"), &link).unwrap();
+        let t = age_live(&d, &link);
+        assert!(obj.exists(), "an old object must stay when the path is a symlink into .git");
+        assert!(t.contains("refused"), "{}", t);
+    }
+
+    #[test]
+    fn age_files_never_touch_a_bare_repo() {
+        let d = tmp("agebare");
+        let bare = d.join("x.git");
+        fs::create_dir_all(bare.join("refs/heads")).unwrap();
+        let obj = bare.join("objects/pack/p.pack");
+        let head = bare.join("HEAD");
+        old_file(&obj);
+        old_file(&head);
+        let loose = d.join("old.json");
+        old_file(&loose);
+        let _ = age_live(&d, &d);
+        assert!(!loose.exists(), "an old file outside the bare repo still goes");
+        assert!(obj.exists() && head.exists(), "a bare repo under the path must stay whole");
+        // the bare repo itself, or a dir inside it, as the path: refused
+        let t = age_live(&d, &bare.join("objects"));
+        assert!(obj.exists(), "an old object must stay when the path is inside a bare repo");
+        assert!(t.contains("refused"), "{}", t);
+    }
+
+    #[test]
+    fn age_files_never_touch_a_dir_holding_a_git_file() {
+        // a linked worktree or a submodule: .git is a file pointing at the real git dir
+        let d = tmp("agewt");
+        let wt = d.join("worktree");
+        let tracked = wt.join("src/tracked.txt");
+        old_file(&tracked);
+        fs::write(wt.join(".git"), "gitdir: /elsewhere/.git/worktrees/wt\n").unwrap();
+        let loose = d.join("old.json");
+        old_file(&loose);
+        let _ = age_live(&d, &d);
+        assert!(!loose.exists(), "an old file outside the worktree still goes");
+        assert!(tracked.exists(), "a dir holding a .git file must stay whole");
+        let t = age_live(&d, &wt.join("src"));
+        assert!(tracked.exists(), "an old tracked file must stay when the path is inside a worktree");
+        assert!(t.contains("refused"), "{}", t);
+    }
+
+    #[test]
+    fn age_files_refuse_a_path_that_cannot_be_resolved() {
+        let d = tmp("agenone");
+        let t = age_live(&d, &d.join("no-such-dir"));
+        assert!(t.contains("refused") && t.contains("cannot be resolved"), "{}", t);
     }
 
     #[test]

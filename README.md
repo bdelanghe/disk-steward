@@ -7,6 +7,8 @@ incident and a chitin `disk.report`. Undeclared big directories are only listed,
 
 **Safe by default:** `live = false` and every consumer's `enable = false`. Deletion needs both. It never deletes a git
 checkout (a dir holding `.git`), a dir with open files (per `lsof`), or anything newer than `min_age_hours`.
+`age-files` also skips `.git` dirs and bare repos under its `path`, and refuses the whole consumer (its row says so)
+when `path` cannot be resolved or resolves to a place inside a checkout, a `.git` dir or a bare repo.
 
 ## Home Manager
 
