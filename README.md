@@ -25,7 +25,8 @@ programs.diskSteward = {
 
 Consumer kinds and their settings: `logs` (`files`, `rotate_mb`, `keep`), `rust-target` (`roots`, `budget_gb`,
 `min_age_hours`), `age-files` (`path`, `max_age_days`), `watch` (`path`, `budget_gb`; report only), `nix-gc`
-(`keep_days`, `bin`). Optional: `ntfy` (a binary called as `<bin> push -t TITLE MESSAGE`), `chitin.package` / `chitin.as`.
+(`keep_days`, `bin`, `settle_secs`: a gc waits this long after the machine wakes, default 600, 0 = no wait; launchd
+fires a missed interval the moment a Mac wakes, and the next interval run does the gc instead). Optional: `ntfy` (a binary called as `<bin> push -t TITLE MESSAGE`), `chitin.package` / `chitin.as`.
 
 ## Checks
 
