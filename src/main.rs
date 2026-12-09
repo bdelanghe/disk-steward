@@ -205,12 +205,28 @@ fn rotate_log(path: &Path, keep: u64, live: bool) -> String {
 
 struct Run<'a> {
     cfg: &'a Config,
-    free: u64,
+    /// None when `df` could not measure the volume: then only budgets drive deletion, never the floor.
+    free: Option<u64>,
     floor: u64,
     now: SystemTime,
 }
 
-fn sweep_targets(r: &Run, c: &Consumer) -> Row {
+/// One rust-target consumer's state across the two reclaim phases (see `sweep_rust_target_group`).
+struct TargetGroup<'c> {
+    c: &'c Consumer,
+    budget: u64,
+    found: usize,
+    total: u64,
+    /// Oldest-first, already past the age/lsof filters: still-deletable candidates after phase 1 (budget-only trim).
+    leftover: Vec<(PathBuf, u64, SystemTime)>,
+    done: usize,
+    freed: u64,
+}
+
+/// Phase 1: each consumer, independently, trims its own items down to its own `budget_gb` (oldest first,
+/// skipping anything younger than `min_age_hours` or with an open fd). The capacity line plays no part here:
+/// a consumer under its own budget is left alone even while the whole disk is below the floor.
+fn budget_trim<'c>(r: &Run, c: &'c Consumer) -> TargetGroup<'c> {
     let roots = c.list("roots");
     let exclude = c.list("exclude");
     let budget = c.n("budget_gb", 60) * GB;
@@ -221,35 +237,92 @@ fn sweep_targets(r: &Run, c: &Consumer) -> Row {
         find_targets(Path::new(root), c.n("depth", 5) as u32, &exclude, &mut found);
     }
     let mut items: Vec<(PathBuf, u64, SystemTime)> = found.into_iter().map(|p| { let (b, t) = tree_stats(&p); (p, b, t) }).collect();
+    let found_n = items.len();
     let total: u64 = items.iter().map(|i| i.1).sum();
-    let over = total > budget || r.free < r.floor;
-    let mut action = format!("{} targets", items.len());
-    if over {
-        items.sort_by_key(|i| i.2); // oldest first
-        let mut cur = total;
-        let mut done = 0;
-        let mut freed = 0u64;
-        for (p, b, newest) in &items {
-            if cur <= budget && r.free + freed >= r.floor {
+    items.sort_by_key(|i| i.2); // oldest first
+    // Age/lsof are checked once, up front: mtime only moves forward during one run, so once an item is too
+    // young everything after it (oldest-first) is too young as well.
+    let eligible: Vec<(PathBuf, u64, SystemTime)> = items.into_iter().filter(|(p, _, newest)| {
+        r.now.duration_since(*newest).unwrap_or(Duration::ZERO) >= min_age && !has_open_files(p, &lsof)
+    }).collect();
+    let mut cur = total;
+    let mut done = 0usize;
+    let mut freed = 0u64;
+    let mut i = 0;
+    while i < eligible.len() && cur > budget {
+        let (_, b, _) = &eligible[i];
+        cur -= b;
+        freed += b;
+        done += 1;
+        i += 1;
+    }
+    let live_here = r.cfg.live() && c.enabled();
+    if live_here {
+        for (p, _, _) in &eligible[..done] {
+            let _ = fs::remove_dir_all(p);
+        }
+    }
+    TargetGroup { c, budget, found: found_n, total, leftover: eligible[done..].to_vec(), done, freed }
+}
+
+/// Phase 2: ONLY if free space is still projected below the floor after every consumer's own budget trim,
+/// pool every consumer's remaining eligible items (phase 1's leftovers) into one list and delete oldest
+/// first ACROSS consumers, stopping as soon as the floor is satisfied. This is what makes the steward act
+/// on the capacity line rather than just on per-consumer budgets: without it, a consumer visited first could
+/// drain itself completely while a sibling consumer still holds older, safer-to-delete data untouched.
+fn sweep_rust_target_group(r: &Run, consumers: &[&Consumer]) -> Vec<Row> {
+    let mut groups: Vec<TargetGroup> = consumers.iter().map(|c| budget_trim(r, c)).collect();
+    // Only consumers the operator has actually enabled can change real free space once `mode=live`.
+    // A report-only (disabled) consumer's phase-1 numbers are for display ("would delete") only: they
+    // must never count toward the floor check or feed the phase-2 pool, or an enabled sibling could
+    // stop reclaiming early against a deficit that a disabled consumer will never actually relieve.
+    let freed_phase1_real: u64 = groups.iter().filter(|g| g.c.enabled()).map(|g| g.freed).sum();
+    let still_below = r.free.map_or(false, |f| f.saturating_add(freed_phase1_real) < r.floor);
+    // Display-only: what a disabled (report-only) consumer's leftover items would total if the floor
+    // check ran against them too. Never added to freed_running or the phase-2 pool below - a disabled
+    // consumer deletes nothing, live or not - this exists purely so a week of dry-run reports gives an
+    // operator a real number to judge a flip by, instead of always reading "0 deleted" regardless of
+    // how much is actually sitting there eligible.
+    let eligible_under_floor: Vec<u64> = groups.iter().map(|g| {
+        if still_below && !g.c.enabled() { g.leftover.iter().map(|(_, b, _)| *b).sum() } else { 0 }
+    }).collect();
+    if still_below {
+        // (group_idx, bytes, newest, path), oldest first across every ENABLED group only.
+        let mut pool: Vec<(usize, u64, SystemTime, PathBuf)> = groups.iter().enumerate()
+            .filter(|(_, g)| g.c.enabled())
+            .flat_map(|(gi, g)| g.leftover.iter().map(move |(p, b, t)| (gi, *b, *t, p.clone())))
+            .collect();
+        pool.sort_by_key(|(_, _, t, _)| *t);
+        let mut freed_running = freed_phase1_real;
+        for (gi, b, _, p) in &pool {
+            if r.free.map_or(true, |f| f.saturating_add(freed_running) >= r.floor) {
                 break;
             }
-            let age = r.now.duration_since(*newest).unwrap_or(Duration::ZERO);
-            if age < min_age || has_open_files(p, &lsof) {
-                continue;
-            }
-            if r.cfg.live() && c.enabled() {
+            let g = &mut groups[*gi];
+            if r.cfg.live() {
                 if fs::remove_dir_all(p).is_err() {
                     continue;
                 }
             }
-            cur -= b;
-            freed += b;
-            done += 1;
+            g.done += 1;
+            g.freed += b;
+            freed_running += b;
         }
-        let verb = if r.cfg.live() && c.enabled() { "deleted" } else { "would delete" };
-        action = format!("{}; {} {} ({} GB)", action, verb, done, gb(freed));
     }
-    Row { name: c.name.clone(), kind: "rust-target".into(), enabled: c.enabled(), size: total, budget, action }
+    groups.into_iter().enumerate().map(|(gi, g)| {
+        let over = g.total > g.budget || g.done > 0;
+        let mut action = if !over {
+            format!("{} targets", g.found)
+        } else {
+            let verb = if r.cfg.live() && g.c.enabled() { "deleted" } else { "would delete" };
+            format!("{} targets; {} {} ({} GB)", g.found, verb, g.done, gb(g.freed))
+        };
+        let eligible = eligible_under_floor[gi];
+        if eligible > 0 {
+            action.push_str(&format!("; eligible under floor: {} GB (report-only, not deleted)", gb(eligible)));
+        }
+        Row { name: g.c.name.clone(), kind: "rust-target".into(), enabled: g.c.enabled(), size: g.total, budget: g.budget, action }
+    }).collect()
 }
 
 fn sweep_logs(r: &Run, c: &Consumer) -> Row {
@@ -268,14 +341,35 @@ fn sweep_logs(r: &Run, c: &Consumer) -> Row {
     Row { name: c.name.clone(), kind: "logs".into(), enabled: c.enabled(), size, budget: rotate, action }
 }
 
+/// Is `d` the top of git's own data or of a checkout: a `.git` dir, a dir holding a `.git` entry (a dir, or the
+/// file a linked worktree or submodule has; a dangling symlink counts), or a bare repo (HEAD, objects/, refs/)?
+fn git_top(d: &Path) -> bool {
+    d.file_name().map_or(false, |n| n == ".git")
+        || fs::symlink_metadata(d.join(".git")).is_ok()
+        || (d.join("HEAD").is_file() && d.join("objects").is_dir() && d.join("refs").is_dir())
+}
+
+/// Why an age-files `path` must not be swept at all, if it must not: it cannot be resolved, or it resolves to a
+/// place at or inside a git checkout, a `.git` dir or a bare repo. Looks at the real path, so a symlink into a
+/// checkout is caught, and at every ancestor, so a subdir of a checkout is too.
+fn age_path_refusal(path: &str) -> Option<String> {
+    let real = match fs::canonicalize(path) { Ok(p) => p, Err(e) => return Some(format!("path cannot be resolved ({})", e)) };
+    real.ancestors().find(|a| git_top(a)).map(|a| format!("path is in a git repo ({})", a.display()))
+}
+
 fn sweep_age(r: &Run, c: &Consumer) -> Row {
     let max_age = Duration::from_secs(c.n("max_age_days", 7) * 86400);
     let live = r.cfg.live() && c.enabled();
     let (mut size, mut old, mut oldb, mut gone) = (0u64, 0u64, 0u64, 0u64);
-    let mut stack = vec![PathBuf::from(c.s("path").unwrap_or(""))];
+    let path = c.s("path").unwrap_or("");
+    // Refuse the whole consumer, live or not, when the path itself sits in a repo: nothing under it is safe to age out.
+    if let Some(why) = age_path_refusal(path) {
+        return Row { name: c.name.clone(), kind: "age-files".into(), enabled: c.enabled(), size: 0, budget: c.n("budget_gb", 0) * GB, action: format!("refused, nothing deleted: {}", why) };
+    }
+    let mut stack = vec![PathBuf::from(path)];
     while let Some(d) = stack.pop() {
-        // Never walk into a git checkout (a dir holding .git) or a .git dir: deleting old objects corrupts the repo.
-        if d.file_name().map_or(false, |n| n == ".git") || d.join(".git").exists() { continue; }
+        // Never walk into a git checkout, a .git dir or a bare repo: deleting old objects corrupts the repo.
+        if git_top(&d) { continue; }
         let rd = match fs::read_dir(&d) { Ok(r) => r, Err(_) => continue };
         for e in rd.flatten() {
             let md = match fs::symlink_metadata(e.path()) { Ok(m) => m, Err(_) => continue };
@@ -301,11 +395,11 @@ fn watch(c: &Consumer) -> Row {
     Row { name: c.name.clone(), kind: "watch".into(), enabled: false, size, budget, action: action.into() }
 }
 
-fn nix_gc(r: &Run, c: &Consumer, free_now: u64) -> Row {
+fn nix_gc(r: &Run, c: &Consumer, free_now: Option<u64>) -> Row {
     let days = c.n("keep_days", 14);
     let live = r.cfg.live() && c.enabled();
-    let need = free_now < r.floor;
-    let action = if !need { "free space above floor, not run".to_string() } else if !live { format!("would run nix-collect-garbage --delete-older-than {}d", days) } else {
+    let need = free_now.map_or(false, |f| f < r.floor);
+    let action = if free_now.is_none() { "free space unknown, not run".to_string() } else if !need { "free space above floor, not run".to_string() } else if !live { format!("would run nix-collect-garbage --delete-older-than {}d", days) } else {
         let bin = c.s("bin").unwrap_or("nix-collect-garbage");
         match Command::new(bin).arg("--delete-older-than").arg(format!("{}d", days)).output() {
             Ok(o) if o.status.success() => format!("ran nix-collect-garbage --delete-older-than {}d", days),
@@ -340,8 +434,9 @@ fn undeclared(cfg: &Config, threshold: u64) -> Vec<(String, u64)> {
     out
 }
 
-fn table(free: u64, floor: u64, live: bool, rows: &[Row], und: &[(String, u64)]) -> String {
-    let mut t = format!("disk-steward {} free {} GB floor {} GB\n", if live { "LIVE" } else { "DRY-RUN" }, gb(free), gb(floor));
+fn table(free: Option<u64>, floor: u64, live: bool, rows: &[Row], und: &[(String, u64)]) -> String {
+    let free = free.map_or("unknown".to_string(), |f| format!("{} GB", gb(f)));
+    let mut t = format!("disk-steward {} free {} floor {} GB\n", if live { "LIVE" } else { "DRY-RUN" }, free, gb(floor));
     t.push_str("consumer | kind | enabled | size GB | budget GB | action\n");
     for r in rows {
         t.push_str(&format!("{} | {} | {} | {} | {} | {}\n", r.name, r.kind, r.enabled, gb(r.size), gb(r.budget), r.action));
@@ -356,33 +451,40 @@ fn json_esc(s: &str) -> String {
     s.chars().map(|c| match c { '"' => "\\\"".to_string(), '\\' => "\\\\".to_string(), c if (c as u32) < 32 => " ".to_string(), c => c.to_string() }).collect()
 }
 
-fn json(free: u64, floor: u64, live: bool, rows: &[Row], und: &[(String, u64)], now: u64) -> String {
+fn json(free: Option<u64>, floor: u64, live: bool, rows: &[Row], und: &[(String, u64)], now: u64) -> String {
     let r: Vec<String> = rows.iter().map(|r| format!("{{\"name\":\"{}\",\"kind\":\"{}\",\"enabled\":{},\"size_bytes\":{},\"budget_bytes\":{},\"action\":\"{}\"}}", json_esc(&r.name), r.kind, r.enabled, r.size, r.budget, json_esc(&r.action))).collect();
     let u: Vec<String> = und.iter().map(|(p, b)| format!("{{\"path\":\"{}\",\"size_bytes\":{}}}", json_esc(p), b)).collect();
-    format!("{{\"at\":{},\"mode\":\"{}\",\"free_bytes\":{},\"floor_bytes\":{},\"below_floor\":{},\"consumers\":[{}],\"undeclared\":[{}]}}\n", now, if live { "live" } else { "dry-run" }, free, floor, free < floor, r.join(","), u.join(","))
+    format!("{{\"at\":{},\"mode\":\"{}\",\"free_bytes\":{},\"floor_bytes\":{},\"below_floor\":{},\"consumers\":[{}],\"undeclared\":[{}]}}\n", now, if live { "live" } else { "dry-run" }, free.map_or("null".to_string(), |f| f.to_string()), floor, free.map_or("null".to_string(), |f| (f < floor).to_string()), r.join(","), u.join(","))
 }
 
 fn run_cfg(cfg: &Config) -> (String, bool) {
     let now = SystemTime::now();
     let vol = cfg.g("volume").unwrap_or("/System/Volumes/Data");
     let floor = cfg.gn("floor_gb", 150) * GB;
-    let free0 = free_bytes(vol).unwrap_or(u64::MAX);
+    let free0 = free_bytes(vol);
     let r = Run { cfg, free: free0, floor, now };
     let order = ["logs", "rust-target", "age-files", "watch", "nix-gc"];
     let mut rows = Vec::new();
     for kind in order {
+        if kind == "rust-target" {
+            // All rust-target consumers are reclaimed as one group: a per-consumer budget trim first, then,
+            // only if still below the floor, one oldest-first pass across every consumer together.
+            let group: Vec<&Consumer> = cfg.consumers.iter().filter(|c| c.s("kind") == Some(kind)).collect();
+            rows.extend(sweep_rust_target_group(&r, &group));
+            continue;
+        }
         for c in cfg.consumers.iter().filter(|c| c.s("kind") == Some(kind)) {
             rows.push(match kind {
                 "logs" => sweep_logs(&r, c),
-                "rust-target" => sweep_targets(&r, c),
                 "age-files" => sweep_age(&r, c),
                 "watch" => watch(c),
-                _ => { let f = free_bytes(vol).unwrap_or(free0); nix_gc(&r, c, f) }
+                _ => { let f = free_bytes(vol).or(free0); nix_gc(&r, c, f) }
             });
         }
     }
     let und = undeclared(cfg, cfg.gn("undeclared_gb", 5) * GB);
-    let free = free_bytes(vol).unwrap_or(free0);
+    let free = free_bytes(vol).or(free0);
+    let below = free.map_or(false, |f| f < floor);
     let epoch = now.duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let sd = PathBuf::from(cfg.g("state_dir").unwrap_or("."));
     let _ = fs::create_dir_all(&sd);
@@ -390,23 +492,24 @@ fn run_cfg(cfg: &Config) -> (String, bool) {
     let _ = fs::write(sd.join("report.txt"), &t);
     let _ = fs::write(sd.join("report.json"), json(free, floor, cfg.live(), &rows, &und, epoch));
     // One contentless pointer per incident: sent on the first run below the floor, re-armed when free space recovers.
+    // Unknown free space neither raises nor clears an incident.
     let flag = sd.join("incident");
-    if free < floor {
+    if below {
         if !flag.exists() {
             if let Some(n) = cfg.g("ntfy") {
                 let ok = Command::new(n).args(["push", "-t", "DATA home stalled", "host disk below the floor, see the fleet map"]).output().map(|o| o.status.success()).unwrap_or(false);
                 if ok { let _ = fs::write(&flag, ""); }
             }
         }
-    } else {
+    } else if free.is_some() {
         let _ = fs::remove_file(&flag);
     }
     // Report to chitin (best effort: the topic schema is the router's, a refusal is logged not fatal).
     if let (Some(ch), Some(who)) = (cfg.g("chitin"), cfg.g("chitin_as")) {
-        let subj = format!("free {} GB floor {} GB {}", gb(free), gb(floor), if cfg.live() { "live" } else { "dry-run" });
+        let subj = format!("free {} floor {} GB {}", free.map_or("unknown".to_string(), |f| format!("{} GB", gb(f))), gb(floor), if cfg.live() { "live" } else { "dry-run" });
         let _ = Command::new(ch).args(["publish", "--as", who, "disk.report", "report", &subj]).output();
     }
-    (t, free < floor)
+    (t, below)
 }
 
 fn main() {
@@ -513,6 +616,107 @@ mod tests {
         assert!(t.exists());
     }
 
+    /// Builds a Config with N rust-target consumers (name, root, enabled) under one live/lsof-true global
+    /// section, and a Run with a pinned `free` instead of the real volume's df (which moves while other
+    /// work runs on this machine) so the floor math is deterministic.
+    fn group_cfg(d: &Path, consumers: &[(&str, &Path, bool)]) -> Config {
+        let mut text = format!("mode=live\nlsof=true\nstate_dir={}/state\n", d.display());
+        for (name, root, enabled) in consumers {
+            text.push_str(&format!(
+                "[consumer {}]\nkind=rust-target\nenabled={}\nroots={}\nbudget_gb=1000\nmin_age_hours=24\n",
+                name, enabled, root.display()
+            ));
+        }
+        parse_config(&text)
+    }
+
+    #[test]
+    fn phase2_pool_excludes_disabled_consumers() {
+        // Reproduces the real failure: a disabled (report-only) consumer holding the OLDER item must
+        // never let an enabled sibling's phase-2 reclaim stop early. Only the enabled consumer's item
+        // may be deleted; the disabled consumer's item must survive untouched either way.
+        let d = tmp("mixpool");
+        let en_root = d.join("en");
+        let dis_root = d.join("dis");
+        fs::create_dir_all(&en_root).unwrap();
+        fs::create_dir_all(&dis_root).unwrap();
+        let newer = mk_target(&en_root, "newer", 64);
+        ageall(&newer, 48);
+        let older = mk_target(&dis_root, "older", 500 * 3); // bigger so the floor check is unambiguous
+        ageall(&older, 500);
+        let (newer_bytes, _) = tree_stats(&newer);
+
+        let cfg = group_cfg(&d, &[("en", &en_root, true), ("dis", &dis_root, false)]);
+        let consumers: Vec<&Consumer> = cfg.consumers.iter().collect();
+        // free=0, floor=newer_bytes: satisfiable only by deleting the enabled consumer's own item.
+        let r = Run { cfg: &cfg, free: Some(0), floor: newer_bytes, now: SystemTime::now() };
+        let _ = sweep_rust_target_group(&r, &consumers);
+
+        assert!(!newer.exists(), "enabled consumer's item must be deleted to actually relieve the floor");
+        assert!(older.exists(), "disabled consumer's item must never be touched, old or not");
+    }
+
+    #[test]
+    fn phase2_reclaims_oldest_across_consumers_not_by_declaration_order() {
+        // Two enabled consumers; the OLDER item sits in the consumer declared (and iterated) second.
+        // Only it should go: that proves the pool orders by age globally, not by consumer order.
+        let d = tmp("globalorder");
+        let a_root = d.join("a");
+        let b_root = d.join("b");
+        fs::create_dir_all(&a_root).unwrap();
+        fs::create_dir_all(&b_root).unwrap();
+        let a_newer = mk_target(&a_root, "a_newer", 64);
+        ageall(&a_newer, 48);
+        let b_older = mk_target(&b_root, "b_older", 64);
+        ageall(&b_older, 500);
+        let (b_older_bytes, _) = tree_stats(&b_older);
+
+        let cfg = group_cfg(&d, &[("a", &a_root, true), ("b", &b_root, true)]);
+        let consumers: Vec<&Consumer> = cfg.consumers.iter().collect();
+        let r = Run { cfg: &cfg, free: Some(0), floor: b_older_bytes, now: SystemTime::now() };
+        let _ = sweep_rust_target_group(&r, &consumers);
+
+        assert!(!b_older.exists(), "the globally oldest item must go first, even from the 2nd consumer");
+        assert!(a_newer.exists(), "the newer item in the 1st-declared consumer must be left alone");
+    }
+
+    #[test]
+    fn unknown_free_space_runs_no_phase2_deletions() {
+        let d = tmp("unknownfree");
+        let root = d.join("rt");
+        fs::create_dir_all(&root).unwrap();
+        let old = mk_target(&root, "old", 64);
+        ageall(&old, 500);
+        let cfg = group_cfg(&d, &[("rt", &root, true)]);
+        let consumers: Vec<&Consumer> = cfg.consumers.iter().collect();
+        // free unmeasurable: phase 2 must not run at all, regardless of how low the floor is.
+        let r = Run { cfg: &cfg, free: None, floor: 0, now: SystemTime::now() };
+        let _ = sweep_rust_target_group(&r, &consumers);
+        assert!(old.exists(), "unknown free space must never trigger a phase-2 delete");
+    }
+
+    #[test]
+    fn disabled_group_reports_eligible_under_floor_but_deletes_nothing() {
+        let d = tmp("eligiblereport");
+        let dis_root = d.join("dis");
+        fs::create_dir_all(&dis_root).unwrap();
+        let old = mk_target(&dis_root, "old", 64);
+        ageall(&old, 500);
+        let (old_bytes, _) = tree_stats(&old);
+
+        let cfg = group_cfg(&d, &[("dis", &dis_root, false)]);
+        let consumers: Vec<&Consumer> = cfg.consumers.iter().collect();
+        let r = Run { cfg: &cfg, free: Some(0), floor: old_bytes, now: SystemTime::now() };
+        let rows = sweep_rust_target_group(&r, &consumers);
+
+        assert!(old.exists(), "a disabled consumer's item is never deleted, floor or no floor");
+        assert!(
+            rows[0].action.contains("eligible under floor"),
+            "the report must say what enabling it would free, action was: {}",
+            rows[0].action
+        );
+    }
+
     #[test]
     fn under_budget_and_above_floor_touches_nothing() {
         let d = tmp("budget");
@@ -567,6 +771,102 @@ mod tests {
         let _ = run_cfg(&c);
         assert!(!loose.exists(), "an old file outside a checkout still goes");
         assert!(obj.exists() && tracked.exists(), "a dir holding .git must stay whole");
+    }
+
+    /// An enabled, live age-files consumer over `path`: the row it reports.
+    fn age_live(d: &Path, path: &Path) -> String {
+        let c = parse_config(&format!("mode=live\nstate_dir={}/st\n[consumer cap]\nkind=age-files\nenabled=true\npath={}\nmax_age_days=7\n", d.display(), path.display()));
+        run_cfg(&c).0
+    }
+    fn old_file(p: &Path) {
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, "x").unwrap();
+        age(p, 24 * 30);
+    }
+
+    #[test]
+    fn age_files_refuse_a_path_inside_a_checkout() {
+        let d = tmp("agesub");
+        let repo = d.join("repo");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        let tracked = repo.join("sub/deep/tracked.txt");
+        old_file(&tracked);
+        let t = age_live(&d, &repo.join("sub"));
+        assert!(tracked.exists(), "an old tracked file under a subdir of a checkout must stay");
+        assert!(t.contains("refused") && t.contains("nothing deleted"), "{}", t);
+    }
+
+    #[test]
+    fn age_files_refuse_a_path_inside_a_git_dir() {
+        let d = tmp("ageobj");
+        let obj = d.join("repo/.git/objects/pack/p.pack");
+        old_file(&obj);
+        let t = age_live(&d, &d.join("repo/.git/objects"));
+        assert!(obj.exists(), "an old object must stay when the path is inside .git");
+        assert!(t.contains("refused"), "{}", t);
+        // a symlink that resolves into the checkout is refused the same way
+        let link = d.join("link");
+        std::os::unix::fs::symlink(d.join("repo/.git/objects"), &link).unwrap();
+        let t = age_live(&d, &link);
+        assert!(obj.exists(), "an old object must stay when the path is a symlink into .git");
+        assert!(t.contains("refused"), "{}", t);
+    }
+
+    #[test]
+    fn age_files_never_touch_a_bare_repo() {
+        let d = tmp("agebare");
+        let bare = d.join("x.git");
+        fs::create_dir_all(bare.join("refs/heads")).unwrap();
+        let obj = bare.join("objects/pack/p.pack");
+        let head = bare.join("HEAD");
+        old_file(&obj);
+        old_file(&head);
+        let loose = d.join("old.json");
+        old_file(&loose);
+        let _ = age_live(&d, &d);
+        assert!(!loose.exists(), "an old file outside the bare repo still goes");
+        assert!(obj.exists() && head.exists(), "a bare repo under the path must stay whole");
+        // the bare repo itself, or a dir inside it, as the path: refused
+        let t = age_live(&d, &bare.join("objects"));
+        assert!(obj.exists(), "an old object must stay when the path is inside a bare repo");
+        assert!(t.contains("refused"), "{}", t);
+    }
+
+    #[test]
+    fn age_files_never_touch_a_dir_holding_a_git_file() {
+        // a linked worktree or a submodule: .git is a file pointing at the real git dir
+        let d = tmp("agewt");
+        let wt = d.join("worktree");
+        let tracked = wt.join("src/tracked.txt");
+        old_file(&tracked);
+        fs::write(wt.join(".git"), "gitdir: /elsewhere/.git/worktrees/wt\n").unwrap();
+        let loose = d.join("old.json");
+        old_file(&loose);
+        let _ = age_live(&d, &d);
+        assert!(!loose.exists(), "an old file outside the worktree still goes");
+        assert!(tracked.exists(), "a dir holding a .git file must stay whole");
+        let t = age_live(&d, &wt.join("src"));
+        assert!(tracked.exists(), "an old tracked file must stay when the path is inside a worktree");
+        assert!(t.contains("refused"), "{}", t);
+    }
+
+    #[test]
+    fn age_files_refuse_a_path_that_cannot_be_resolved() {
+        let d = tmp("agenone");
+        let t = age_live(&d, &d.join("no-such-dir"));
+        assert!(t.contains("refused") && t.contains("cannot be resolved"), "{}", t);
+    }
+
+    #[test]
+    fn unmeasurable_free_space_is_reported_unknown_not_infinite() {
+        let d = tmp("nodf");
+        let c = parse_config(&format!("mode=dry-run\nvolume={}/no-such-volume\nstate_dir={}/st\n", d.display(), d.display()));
+        let (t, below) = run_cfg(&c);
+        assert!(t.starts_with("disk-steward DRY-RUN free unknown floor"), "{}", t);
+        assert!(!below);
+        let j = fs::read_to_string(d.join("st/report.json")).unwrap();
+        assert!(j.contains("\"free_bytes\":null"), "{}", j);
+        assert!(j.contains("\"below_floor\":null"), "{}", j);
     }
 
     #[test]
