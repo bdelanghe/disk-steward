@@ -395,11 +395,51 @@ fn watch(c: &Consumer) -> Row {
     Row { name: c.name.clone(), kind: "watch".into(), enabled: false, size, budget, action: action.into() }
 }
 
-fn nix_gc(r: &Run, c: &Consumer, free_now: Option<u64>) -> Row {
+/// The `sec` of `sysctl -n kern.waketime` (`{ sec = 1796834702, usec = 164626 } Wed Dec  9 ...`), epoch seconds.
+fn parse_waketime(text: &str) -> Option<u64> {
+    text.split("sec = ").nth(1)?.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
+}
+
+/// How long ago the machine last woke from sleep. None where that cannot be read (not macOS) or it has not slept
+/// since boot (the kernel then reports 0).
+fn since_wake() -> Option<Duration> {
+    let out = Command::new("/usr/sbin/sysctl").args(["-n", "kern.waketime"]).output().ok()?;
+    wake_age(parse_waketime(&String::from_utf8_lossy(&out.stdout))?, SystemTime::now())
+}
+
+/// A wake at 0 is no wake. A wake after `now` (a clock that moved) is not waited on either: the gc runs.
+fn wake_age(woke: u64, now: SystemTime) -> Option<Duration> {
+    if woke == 0 { return None; }
+    now.duration_since(SystemTime::UNIX_EPOCH + Duration::from_secs(woke)).ok()
+}
+
+/// Whether this run's gc waits for the machine to settle. The first run that waits writes `<state_dir>/gc-held` with
+/// its time; a machine that only ever wakes for less than an interval would otherwise never gc, so once the gc has
+/// waited `max_hold_secs` it runs, settled or not.
+fn held(r: &Run, c: &Consumer, woke: Option<Duration>) -> Option<String> {
+    let settle = c.n("settle_secs", 600);
+    let stamp = PathBuf::from(r.cfg.g("state_dir").unwrap_or(".")).join("gc-held");
+    let Some(w) = woke.filter(|w| w.as_secs() < settle) else { let _ = fs::remove_file(&stamp); return None; };
+    let now = r.now.duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let since = fs::read_to_string(&stamp).ok().and_then(|s| s.trim().parse::<u64>().ok()).unwrap_or_else(|| {
+        if let Some(d) = stamp.parent() { let _ = fs::create_dir_all(d); }
+        let _ = fs::write(&stamp, now.to_string());
+        now
+    });
+    if now.saturating_sub(since) >= c.n("max_hold_secs", 6 * 3600) { let _ = fs::remove_file(&stamp); return None; }
+    Some(format!("woke {}s ago, settling for {}s, not run", w.as_secs(), settle))
+}
+
+/// launchd fires a missed interval the moment the machine wakes, which is when the person is waiting on it: a gc
+/// then competes with everything else coming back. So a gc waits `settle_secs` (default 600, 0 = no wait) after a
+/// wake; the next interval run does it.
+fn nix_gc(r: &Run, c: &Consumer, free_now: Option<u64>, woke: Option<Duration>) -> Row {
     let days = c.n("keep_days", 14);
     let live = r.cfg.live() && c.enabled();
     let need = free_now.map_or(false, |f| f < r.floor);
-    let action = if free_now.is_none() { "free space unknown, not run".to_string() } else if !need { "free space above floor, not run".to_string() } else if !live { format!("would run nix-collect-garbage --delete-older-than {}d", days) } else {
+    let action = if free_now.is_none() { "free space unknown, not run".to_string() } else if !need { "free space above floor, not run".to_string() } else if let Some(why) = held(r, c, woke) {
+        why
+    } else if !live { format!("would run nix-collect-garbage --delete-older-than {}d", days) } else {
         let bin = c.s("bin").unwrap_or("nix-collect-garbage");
         match Command::new(bin).arg("--delete-older-than").arg(format!("{}d", days)).output() {
             Ok(o) if o.status.success() => format!("ran nix-collect-garbage --delete-older-than {}d", days),
@@ -478,7 +518,7 @@ fn run_cfg(cfg: &Config) -> (String, bool) {
                 "logs" => sweep_logs(&r, c),
                 "age-files" => sweep_age(&r, c),
                 "watch" => watch(c),
-                _ => { let f = free_bytes(vol).or(free0); nix_gc(&r, c, f) }
+                _ => { let f = free_bytes(vol).or(free0); nix_gc(&r, c, f, since_wake()) }
             });
         }
     }
@@ -555,6 +595,60 @@ mod tests {
             if d.is_dir() { for e in fs::read_dir(&d).unwrap().flatten() { st.push(e.path()); } let f = fs::File::open(&d).unwrap(); let _ = f.set_modified(SystemTime::now() - Duration::from_secs(hours * 3600)); } else { age(&d, hours); }
         }
     }
+    #[test]
+    fn waketime_is_read_from_the_sysctl_text() {
+        assert_eq!(parse_waketime("{ sec = 1796834702, usec = 164626 } Wed Dec  9 11:45:02 2026\n"), Some(1796834702));
+        assert_eq!(parse_waketime("{ sec = 0, usec = 0 } Thu Jan  1 00:00:00 1970\n"), Some(0));
+        assert_eq!(parse_waketime("sysctl: unknown oid 'kern.waketime'\n"), None);
+    }
+
+    #[test]
+    fn a_gc_waits_for_the_machine_to_settle_after_a_wake() {
+        // dry-run below the floor: "would run" is the gc's turn, so the row says whether the wake held it back.
+        let d = tmp("gc-settle");
+        let conf = |mode: &str, extra: &str| parse_config(&format!("mode={}\nstate_dir={}\n[consumer store]\nkind=nix-gc\nenabled=true\n{}", mode, d.display(), extra));
+        let at = |secs: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000 + secs);
+        let gc = |extra: &str, woke: Option<u64>| {
+            let _ = fs::remove_file(d.join("gc-held"));
+            let cfg = conf("dry-run", extra);
+            let r = Run { cfg: &cfg, free: Some(0), floor: GB, now: at(0) };
+            nix_gc(&r, &cfg.consumers[0], Some(0), woke.map(Duration::from_secs)).action
+        };
+        assert_eq!(gc("", Some(30)), "woke 30s ago, settling for 600s, not run");
+        assert!(gc("", Some(600)).starts_with("would run"), "settled");
+        assert!(gc("", None).starts_with("would run"), "no wake known: nothing to wait for");
+        assert!(gc("settle_secs=0\n", Some(1)).starts_with("would run"), "0 turns the wait off");
+        assert_eq!(gc("settle_secs=3600\n", Some(900)), "woke 900s ago, settling for 3600s, not run");
+        // above the floor nothing was going to run: the report says that, not the wake
+        let cfg = conf("dry-run", "");
+        let r = Run { cfg: &cfg, free: Some(2 * GB), floor: GB, now: at(0) };
+        assert_eq!(nix_gc(&r, &cfg.consumers[0], Some(2 * GB), Some(Duration::from_secs(5))).action, "free space above floor, not run");
+
+        // live: while settling the gc is not started (this bin would say "not run: No such file" if it were)
+        let _ = fs::remove_file(d.join("gc-held"));
+        let live = conf("live", "bin=/nonexistent/nix-collect-garbage\n");
+        let run = |secs: u64, woke: u64| nix_gc(&Run { cfg: &live, free: Some(0), floor: GB, now: at(secs) }, &live.consumers[0], Some(0), Some(Duration::from_secs(woke))).action;
+        assert_eq!(run(0, 5), "woke 5s ago, settling for 600s, not run");
+        // a machine that only ever wakes briefly: every run lands inside the settle, and the gc still gets its turn
+        // once it has waited max_hold_secs (6 h) since the first run that held it
+        assert!(d.join("gc-held").exists());
+        assert_eq!(run(6 * 3600 - 1, 5), "woke 5s ago, settling for 600s, not run");
+        assert!(run(6 * 3600, 5).starts_with("nix-collect-garbage not run: "), "held long enough: it runs");
+        assert!(!d.join("gc-held").exists(), "and the wait starts over");
+        // a settled run clears the wait too
+        assert_eq!(run(7 * 3600, 5), "woke 5s ago, settling for 600s, not run");
+        assert!(run(7 * 3600 + 60, 900).starts_with("nix-collect-garbage not run: "));
+        assert!(!d.join("gc-held").exists());
+    }
+
+    #[test]
+    fn a_wake_at_zero_or_after_now_is_not_waited_on() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1000);
+        assert_eq!(wake_age(940, now), Some(Duration::from_secs(60)));
+        assert_eq!(wake_age(0, now), None, "never slept since boot");
+        assert_eq!(wake_age(1001, now), None, "the clock moved: run rather than wait");
+    }
+
     fn cfg_for(mode: &str, enabled: &str, root: &Path, budget_gb: u64, floor_gb: u64) -> Config {
         parse_config(&format!("mode={}\nfloor_gb={}\nlsof=true\nstate_dir={}/state\n[consumer rt]\nkind=rust-target\nenabled={}\nroots={}\nbudget_gb={}\nmin_age_hours=24\n", mode, floor_gb, root.display(), enabled, root.display(), budget_gb))
     }
