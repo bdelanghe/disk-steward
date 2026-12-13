@@ -112,6 +112,37 @@ fn tree_stats(p: &Path) -> (u64, SystemTime) {
 
 fn is_rust_target(p: &Path) -> bool {
     p.join(".rustc_info.json").is_file() || (p.join("CACHEDIR.TAG").is_file() && (p.join("debug").is_dir() || p.join("release").is_dir()))
+        || is_bazel_output_base(p)
+}
+
+/// A Bazel output base (`<output_user_root>/<md5 of the workspace>`): Bazel writes `DO_NOT_BUILD_HERE` (the workspace path) at its top
+/// and keeps its build tree in `execroot`. It is a build cache shaped like a cargo target: the workspace rebuilds it, and a live Bazel
+/// server holds `server/jvm.out` open, so the lsof guard keeps a running one. On phobos 2026-12-13 four idle ones held 25 GiB.
+fn is_bazel_output_base(p: &Path) -> bool {
+    p.join("DO_NOT_BUILD_HERE").is_file() && p.join("execroot").is_dir()
+}
+
+/// `remove_dir_all`, and when that fails, again after giving the owner write on every dir under `p`: Bazel leaves its external
+/// repositories and action outputs read-only, and a file in a read-only dir cannot be unlinked.
+fn remove_tree(p: &Path) -> std::io::Result<()> {
+    if fs::remove_dir_all(p).is_ok() {
+        return Ok(());
+    }
+    use std::os::unix::fs::PermissionsExt;
+    let mut st = vec![p.to_path_buf()];
+    while let Some(d) = st.pop() {
+        let Ok(md) = fs::symlink_metadata(&d) else { continue };
+        if !md.is_dir() {
+            continue;
+        }
+        let mut perm = md.permissions();
+        perm.set_mode(perm.mode() | 0o700);
+        let _ = fs::set_permissions(&d, perm);
+        if let Ok(rd) = fs::read_dir(&d) {
+            st.extend(rd.flatten().map(|e| e.path()));
+        }
+    }
+    fs::remove_dir_all(p)
 }
 
 /// Cargo target dirs under `root` (depth-limited; a found target is not descended into). Never returns a dir holding a `.git`.
@@ -259,7 +290,7 @@ fn budget_trim<'c>(r: &Run, c: &'c Consumer) -> TargetGroup<'c> {
     let live_here = r.cfg.live() && c.enabled();
     if live_here {
         for (p, _, _) in &eligible[..done] {
-            let _ = fs::remove_dir_all(p);
+            let _ = remove_tree(p);
         }
     }
     TargetGroup { c, budget, found: found_n, total, leftover: eligible[done..].to_vec(), done, freed }
@@ -300,7 +331,7 @@ fn sweep_rust_target_group(r: &Run, consumers: &[&Consumer]) -> Vec<Row> {
             }
             let g = &mut groups[*gi];
             if r.cfg.live() {
-                if fs::remove_dir_all(p).is_err() {
+                if remove_tree(p).is_err() {
                     continue;
                 }
             }
@@ -697,6 +728,26 @@ mod tests {
         assert!(!old.exists(), "old target should go");
         assert!(fresh.exists(), "recent target must stay");
         assert!(git.exists(), "a dir holding .git must stay");
+    }
+
+    #[test]
+    fn an_idle_bazel_output_base_goes_even_when_read_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tmp("bazel");
+        let ob = d.join("a24884e263bf295471442b2a5fee53f0");
+        let ext = ob.join("execroot/_main/external/repo");
+        fs::create_dir_all(&ext).unwrap();
+        fs::write(ob.join("DO_NOT_BUILD_HERE"), "/w").unwrap();
+        fs::write(ext.join("blob"), vec![1u8; 64 * 1024]).unwrap();
+        ageall(&ob, 100);
+        fs::set_permissions(&ext, fs::Permissions::from_mode(0o555)).unwrap();
+        let install = d.join("install"); // Bazel's own install base: no DO_NOT_BUILD_HERE, never matched
+        fs::create_dir_all(&install).unwrap();
+        ageall(&install, 100);
+        let c = cfg_for("live", "true", &d, 0, 0);
+        let _ = run_cfg(&c);
+        assert!(!ob.exists(), "an idle output base should go, read-only dirs and all");
+        assert!(install.exists(), "a dir that is not an output base must stay");
     }
 
     #[test]
