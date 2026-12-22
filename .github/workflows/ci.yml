@@ -3,7 +3,7 @@ name: ci
 # macOS (the module-eval check, which needs launchd) only once the repo is public, where hosted minutes are free.
 on:
   push:
-    branches: [ main ]
+    branches: [ main, wip/bdelanghe ]
   pull_request:
 permissions:
   contents: read
@@ -25,3 +25,22 @@ jobs:
         uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b # v31.11.3
       - if: steps.gate.outputs.skip != 'true'
         run: nix flake check -L
+  # cake: the live plan (cake/live/pr.toml) lives on wip/bdelanghe only, never on main. Where it exists, every changed hunk
+  # must be in exactly one slice or the fridge. Where it does not (main, and every pull request made from main), this job
+  # does nothing. cake is pinned to a full commit of bdelanghe/cake and built from source by nix; the lock is written to a
+  # temp file, so the run changes nothing in the checkout. It never pushes, serves or lands.
+  cake-ice:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Is there a live plan
+        id: plan
+        run: |
+          if [ -f cake/live/pr.toml ]; then echo "found=true" >> "$GITHUB_OUTPUT"; else echo "no cake/live/pr.toml here: nothing to check"; fi
+      - if: steps.plan.outputs.found == 'true'
+        uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b # v31.11.3
+      - if: steps.plan.outputs.found == 'true'
+        run: |
+          nix run "github:bdelanghe/cake/e15600ed044825b912d2ee6ddc8fa967a0dfc942#cli" -- ice --plan cake/live/pr.toml --lock "$RUNNER_TEMP/cake-live.lock" --base origin/main --wip HEAD
