@@ -37,3 +37,9 @@ that has waited this long runs anyway, default 21600, so a machine that only wak
 
 `nix flake check`: the crate's unit tests (in the package build), the conf renderer, static safety properties, and on
 macOS the module evaluated under Home Manager.
+
+## See also
+
+`clean-build-caches.sh` by Alex Kesling: one bash file,
+run by hand, for Bazel output bases and stray cargo `target/` dirs, with a report of what it kept and why. The
+`orphans = "reclaim"` rule here, for an output base whose workspace was deleted, is his idea.
