@@ -117,9 +117,62 @@ fn is_rust_target(p: &Path) -> bool {
 
 /// A Bazel output base (`<output_user_root>/<md5 of the workspace>`): Bazel writes `DO_NOT_BUILD_HERE` (the workspace path) at its top
 /// and keeps its build tree in `execroot`. It is a build cache shaped like a cargo target: the workspace rebuilds it, and a live Bazel
-/// server holds `server/jvm.out` open, so the lsof guard keeps a running one. On phobos 2026-12-13 four idle ones held 25 GiB.
+/// server holds `server/jvm.out` open, so the lsof guard keeps a running one. On one Mac four idle ones held 25 GiB.
 fn is_bazel_output_base(p: &Path) -> bool {
     p.join("DO_NOT_BUILD_HERE").is_file() && p.join("execroot").is_dir()
+}
+
+/// An output base whose workspace is gone: `DO_NOT_BUILD_HERE` holds the workspace path, and nothing is at that path any more
+/// (a deleted worktree or scratch checkout). Only a workspace made again at the same path would use it, and that costs one cold
+/// build, so with `orphans = reclaim` it goes whatever the budget says; the age and lsof guards still apply. Only a dir named as
+/// Bazel names an output base (32 lowercase hex digits, the md5 of the workspace path) is ever called an orphan.
+///
+/// "Gone" is only said when it can be told apart from "not reachable right now" (see `workspace_is_gone`). Anything else, and a
+/// marker that is empty, unreadable or not an absolute path, is not an orphan: only the budget and the floor can take it.
+fn is_orphaned_bazel_base(p: &Path) -> bool {
+    if !is_bazel_output_base(p) {
+        return false;
+    }
+    let hash_named = p.file_name().and_then(|n| n.to_str()).map_or(false, |n| n.len() == 32 && n.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+    if !hash_named {
+        return false;
+    }
+    let Ok(text) = fs::read_to_string(p.join("DO_NOT_BUILD_HERE")) else { return false };
+    // The marker is the path and at most one closing newline. Nothing is trimmed: a path may end in a space. More than one
+    // line, or a control character, is not a path this can judge.
+    let ws = text.strip_suffix('\n').unwrap_or(&text);
+    if ws.is_empty() || ws.chars().any(|c| c.is_control()) {
+        return false;
+    }
+    workspace_is_gone(Path::new(ws))
+}
+
+/// Dirs that hold mount points. A workspace anywhere under one is never called deleted: a name missing there may be a drive
+/// that is not plugged in or a share that is not mounted, and a folder left behind at the mount point looks like any other.
+const MOUNT_DIRS: [&str; 5] = ["/Volumes", "/mnt", "/media", "/net", "/run/media"];
+
+/// True only when `ws` was deleted, as far as this process can tell:
+///   - it is not under a directory of mount points, and not directly under `/`;
+///   - the lookup fails with "not found" (a permission or I/O error is not an answer);
+///   - its parent is a real directory that still holds something. A mount that is absent takes the workspace's parents with
+///     it or leaves an empty mount point, so both read as "cannot tell".
+fn workspace_is_gone(ws: &Path) -> bool {
+    if !ws.is_absolute() || MOUNT_DIRS.iter().any(|m| ws.starts_with(m)) {
+        return false;
+    }
+    match fs::symlink_metadata(ws) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        _ => return false,
+    }
+    let Some(parent) = ws.parent() else { return false };
+    if parent == Path::new("/") {
+        return false;
+    }
+    match fs::symlink_metadata(parent) {
+        Ok(md) if md.is_dir() => {}
+        _ => return false,
+    }
+    fs::read_dir(parent).map_or(false, |mut rd| rd.next().is_some())
 }
 
 /// `remove_dir_all`, and when that fails, again after giving the owner write on every dir under `p`: Bazel leaves its external
@@ -252,6 +305,8 @@ struct TargetGroup<'c> {
     leftover: Vec<(PathBuf, u64, SystemTime)>,
     done: usize,
     freed: u64,
+    /// How many of `done` were Bazel output bases whose workspace is gone (taken whatever the budget said).
+    orphans: usize,
 }
 
 /// Phase 1: each consumer, independently, trims its own items down to its own `budget_gb` (oldest first,
@@ -276,24 +331,36 @@ fn budget_trim<'c>(r: &Run, c: &'c Consumer) -> TargetGroup<'c> {
     let eligible: Vec<(PathBuf, u64, SystemTime)> = items.into_iter().filter(|(p, _, newest)| {
         r.now.duration_since(*newest).unwrap_or(Duration::ZERO) >= min_age && !has_open_files(p, &lsof)
     }).collect();
+    // Oldest first, an item goes while the consumer is over its budget. An orphaned Bazel output base goes whatever the budget
+    // says, but only where the consumer asks for it (`orphans = reclaim`; the default leaves them to the budget). `cur` only falls, so once it is at the budget every later item that is not an
+    // orphan stays, exactly as before.
+    let orphans_go = c.s("orphans") == Some("reclaim");
     let mut cur = total;
-    let mut done = 0usize;
-    let mut freed = 0u64;
-    let mut i = 0;
-    while i < eligible.len() && cur > budget {
-        let (_, b, _) = &eligible[i];
-        cur -= b;
-        freed += b;
-        done += 1;
-        i += 1;
-    }
-    let live_here = r.cfg.live() && c.enabled();
-    if live_here {
-        for (p, _, _) in &eligible[..done] {
-            let _ = remove_tree(p);
+    let mut take: Vec<(PathBuf, u64, bool)> = Vec::new();
+    let mut leftover: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
+    for (p, b, t) in eligible {
+        let orphan = orphans_go && is_orphaned_bazel_base(&p);
+        if orphan || cur > budget {
+            cur -= b;
+            take.push((p, b, orphan));
+        } else {
+            leftover.push((p, b, t));
         }
     }
-    TargetGroup { c, budget, found: found_n, total, leftover: eligible[done..].to_vec(), done, freed }
+    let live_here = r.cfg.live() && c.enabled();
+    let (mut done, mut freed, mut orphans) = (0usize, 0u64, 0usize);
+    for (p, b, orphan) in &take {
+        // An orphan that cannot be removed is met again on every run, so in a live run it counts only once it is really gone:
+        // counting it as freed would let the floor pass stop short each time. An item taken for the budget is counted as it
+        // always was, removed or not, so nothing changes for a consumer that does not ask for orphans.
+        if live_here && remove_tree(p).is_err() && *orphan {
+            continue;
+        }
+        done += 1;
+        freed += b;
+        orphans += *orphan as usize;
+    }
+    TargetGroup { c, budget, found: found_n, total, leftover, done, freed, orphans }
 }
 
 /// Phase 2: ONLY if free space is still projected below the floor after every consumer's own budget trim,
@@ -348,6 +415,9 @@ fn sweep_rust_target_group(r: &Run, consumers: &[&Consumer]) -> Vec<Row> {
             let verb = if r.cfg.live() && g.c.enabled() { "deleted" } else { "would delete" };
             format!("{} targets; {} {} ({} GB)", g.found, verb, g.done, gb(g.freed))
         };
+        if g.orphans > 0 {
+            action.push_str(&format!("; {} of them Bazel output bases whose workspace is gone", g.orphans));
+        }
         let eligible = eligible_under_floor[gi];
         if eligible > 0 {
             action.push_str(&format!("; eligible under floor: {} GB (report-only, not deleted)", gb(eligible)));
@@ -748,6 +818,107 @@ mod tests {
         let _ = run_cfg(&c);
         assert!(!ob.exists(), "an idle output base should go, read-only dirs and all");
         assert!(install.exists(), "a dir that is not an output base must stay");
+    }
+
+    fn mk_base(d: &Path, hash: &str, workspace: &str) -> PathBuf {
+        let ob = d.join(hash);
+        fs::create_dir_all(ob.join("execroot/_main")).unwrap();
+        fs::write(ob.join("DO_NOT_BUILD_HERE"), workspace).unwrap();
+        fs::write(ob.join("execroot/_main/blob"), vec![1u8; 64 * 1024]).unwrap();
+        ageall(&ob, 100);
+        ob
+    }
+
+    #[test]
+    fn an_orphaned_bazel_output_base_goes_under_budget_and_above_the_floor() {
+        let d = tmp("orphan");
+        let ws = d.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let gone = mk_base(&d, "0123456789abcdef0123456789abcdef", &format!("{}\n", d.join("no-such-workspace").display()));
+        let kept = mk_base(&d, "fedcba9876543210fedcba9876543210", &ws.display().to_string());
+        let unknown = mk_base(&d, "00000000000000000000000000000000", "");
+        let relative = mk_base(&d, "11111111111111111111111111111111", "no-such-workspace");
+        let cargo = mk_target(&d, "old-cargo", 64);
+        ageall(&cargo, 100);
+        let mut c = cfg_for("live", "true", &d, 1000, 0);
+        c.consumers[0].kv.insert("orphans".into(), "reclaim".into());
+        let (report, _) = run_cfg(&c);
+        assert!(!gone.exists(), "a base whose workspace is gone should go even under budget");
+        assert!(kept.exists(), "a base whose workspace still exists stays while under budget");
+        assert!(unknown.exists(), "an empty marker names no workspace: not an orphan");
+        assert!(relative.exists(), "a relative marker cannot be checked: not an orphan");
+        assert!(cargo.exists(), "a cargo target is never an orphan");
+        assert!(report.contains("deleted 1 ") && report.contains("1 of them Bazel output bases whose workspace is gone"), "{}", report);
+    }
+
+    #[test]
+    fn an_orphaned_bazel_output_base_is_kept_unless_asked_for_and_every_guard_passes() {
+        let d = tmp("orphan-kept");
+        let missing = d.join("no-such-workspace").display().to_string();
+        let ob = mk_base(&d, "0123456789abcdef0123456789abcdef", &missing);
+        let with = |mode: &str, enabled: &str| { let mut c = cfg_for(mode, enabled, &d, 1000, 0); c.consumers[0].kv.insert("orphans".into(), "reclaim".into()); c };
+        let _ = run_cfg(&cfg_for("live", "true", &d, 1000, 0));
+        assert!(ob.exists(), "without orphans = reclaim it is left to the budget");
+        let (report, _) = run_cfg(&with("dry-run", "true"));
+        assert!(ob.exists() && report.contains("would delete 1 "), "{}", report);
+        let _ = run_cfg(&with("live", "false"));
+        assert!(ob.exists(), "a consumer that is not enabled deletes nothing");
+        let mut open = with("live", "true");
+        open.global.insert("lsof".into(), "echo".into());
+        let _ = run_cfg(&open);
+        assert!(ob.exists(), "open files still block it");
+        ageall(&ob, 1);
+        let _ = run_cfg(&with("live", "true"));
+        assert!(ob.exists(), "younger than min_age_hours still blocks it");
+    }
+
+    #[test]
+    fn only_a_hash_named_base_with_a_one_line_marker_is_an_orphan() {
+        let d = tmp("orphan-shape");
+        let missing = d.join("no-such-workspace").display().to_string();
+        assert!(is_orphaned_bazel_base(&mk_base(&d, "0123456789abcdef0123456789abcdef", &missing)));
+        assert!(is_orphaned_bazel_base(&mk_base(&d, "1123456789abcdef0123456789abcdef", &format!("{}\n", missing))));
+        assert!(!is_orphaned_bazel_base(&mk_base(&d, "not-a-hash", &missing)), "not named as Bazel names an output base");
+        assert!(!is_orphaned_bazel_base(&mk_base(&d, "0123456789ABCDEF0123456789ABCDEF", &missing)), "Bazel writes lowercase");
+        assert!(!is_orphaned_bazel_base(&mk_base(&d, "2123456789abcdef0123456789abcdef", &format!("{}\n{}\n", missing, missing))), "two lines");
+        assert!(!is_orphaned_bazel_base(&mk_base(&d, "3123456789abcdef0123456789abcdef", "\n")), "an empty path");
+        assert!(!is_orphaned_bazel_base(&mk_target(&d, "4123456789abcdef0123456789abcdef", 1)), "a cargo target");
+    }
+
+    #[test]
+    fn an_orphan_goes_while_an_older_base_with_a_workspace_stays_under_budget() {
+        let d = tmp("orphan-order");
+        let ws = d.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let older = mk_base(&d, "0123456789abcdef0123456789abcdef", &ws.display().to_string());
+        ageall(&older, 500);
+        let orphan = mk_base(&d, "fedcba9876543210fedcba9876543210", &d.join("no-such-workspace").display().to_string());
+        let in_checkout = mk_base(&d, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", &d.join("no-such-workspace").display().to_string());
+        fs::create_dir_all(in_checkout.join(".git")).unwrap();
+        ageall(&in_checkout, 100);
+        let mut c = cfg_for("live", "true", &d, 1000, 0);
+        c.consumers[0].kv.insert("orphans".into(), "reclaim".into());
+        let _ = run_cfg(&c);
+        assert!(!orphan.exists() && older.exists(), "the orphan goes; the older base with a workspace is under budget and stays");
+        assert!(in_checkout.exists(), "a dir holding .git is never a candidate, orphan or not");
+    }
+
+    #[test]
+    fn a_workspace_that_cannot_be_reached_is_not_gone() {
+        let d = tmp("gone");
+        fs::write(d.join("sibling"), "x").unwrap();
+        assert!(workspace_is_gone(&d.join("deleted")), "missing, in a dir that still holds something");
+        assert!(!workspace_is_gone(&d), "it exists");
+        assert!(!workspace_is_gone(Path::new("relative/path")));
+        assert!(!workspace_is_gone(Path::new("")));
+        assert!(!workspace_is_gone(&d.join("unplugged/ws")), "its parent is missing too: a drive that is not mounted");
+        let empty = d.join("mountpoint");
+        fs::create_dir_all(&empty).unwrap();
+        assert!(!workspace_is_gone(&empty.join("ws")), "an empty parent is an absent mount");
+        for p in ["/no-such-top-level-dir", "/Volumes/no-such-drive", "/mnt/no-such-drive", "/media/no-such-drive", "/net/no-such-host", "/run/media/no-such-user", "/run/media/someone/no-such-drive", "/Volumes/left-behind-folder/ws", "/net/host/share/ws", "/mnt/a/b/c"] {
+            assert!(!workspace_is_gone(Path::new(p)), "{} is under a directory of mount points, or directly under /", p);
+        }
+        assert!(!workspace_is_gone(&d.join("sibling/ws")), "a parent that is a file answers 'not a directory', which is not 'not found'");
     }
 
     #[test]
