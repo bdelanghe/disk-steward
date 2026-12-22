@@ -24,7 +24,11 @@ programs.diskSteward = {
 ```
 
 Consumer kinds and their settings: `logs` (`files`, `rotate_mb`, `keep`), `rust-target` (`roots`, `budget_gb`,
-`min_age_hours`), `age-files` (`path`, `max_age_days`), `watch` (`path`, `budget_gb`; report only), `nix-gc`
+`min_age_hours`, `orphans`; it also takes Bazel output bases found under `roots`. With `orphans = "reclaim"`, one whose
+workspace was deleted goes whatever the budget says, still only when old enough and with no open files. A workspace
+that cannot be reached does not count as deleted: nothing under `/Volumes`, `/mnt`, `/media`, `/net` or `/run/media`
+ever does. A workspace on a mount point somewhere else can still read as deleted while unmounted, which costs a cold
+build. Off by default), `age-files` (`path`, `max_age_days`), `watch` (`path`, `budget_gb`; report only), `nix-gc`
 (`keep_days`, `bin`, `settle_secs`: a gc waits this long after the machine wakes, default 600, 0 = no wait; launchd
 fires a missed interval the moment a Mac wakes, and the next interval run does the gc instead; `max_hold_secs`: a gc
 that has waited this long runs anyway, default 21600, so a machine that only wakes briefly still collects). Optional: `ntfy` (a binary called as `<bin> push -t TITLE MESSAGE`), `chitin.package` / `chitin.as`.
