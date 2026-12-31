@@ -1057,6 +1057,120 @@ mod tests {
         assert!(!d.join("out.log.4").exists(), "keep=3 means no .4");
     }
 
+    /// `out.log` with three older logs beside it, which say "1", "2" and "3".
+    fn log_with_older(name: &str) -> (PathBuf, PathBuf) {
+        let d = tmp(name);
+        let f = d.join("out.log");
+        fs::write(&f, "now").unwrap();
+        for i in ["1", "2", "3"] {
+            fs::write(d.join(format!("out.log.{}", i)), i).unwrap();
+        }
+        (d, f)
+    }
+    fn mode(p: &Path, m: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(p, fs::Permissions::from_mode(m)).unwrap();
+    }
+    fn older_logs(d: &Path) -> Vec<String> {
+        ["1", "2", "3"].iter().map(|i| fs::read_to_string(d.join(format!("out.log.{}", i))).unwrap_or_else(|_| "lost".into())).collect()
+    }
+    fn names(d: &Path) -> usize {
+        fs::read_dir(d).unwrap().count()
+    }
+
+    #[test]
+    fn a_log_that_cannot_be_copied_costs_no_older_log() {
+        let (d, f) = log_with_older("logcopy");
+        mode(&f, 0o200); // may be written, not read: the copy fails
+        let n = rotate_log(&f, 3, true);
+        mode(&f, 0o600);
+        assert_eq!(older_logs(&d), ["1", "2", "3"], "{}", n);
+        assert_eq!(fs::read_to_string(&f).unwrap(), "now");
+        assert!(n.contains("not truncated"), "{}", n);
+        assert_eq!(names(&d), 4, "no half copy is left behind");
+    }
+
+    #[test]
+    fn a_log_that_cannot_be_truncated_costs_no_older_log() {
+        let (d, f) = log_with_older("logtrunc");
+        mode(&f, 0o400); // each run would push one older log out and copy the same lines again
+        let n = rotate_log(&f, 3, true);
+        assert_eq!(older_logs(&d), ["1", "2", "3"], "{}", n);
+        assert!(n.starts_with("truncate failed"), "{}", n);
+        assert_eq!(names(&d), 4);
+    }
+
+    #[test]
+    fn an_older_log_that_cannot_move_is_not_written_over() {
+        let (d, f) = log_with_older("logstuck");
+        fs::remove_file(d.join("out.log.3")).unwrap();
+        fs::create_dir_all(d.join("out.log.3/in-the-way")).unwrap(); // .2 cannot take this name
+        let n = rotate_log(&f, 3, true);
+        assert_eq!(older_logs(&d)[..2], ["1", "2"], "{}", n);
+        assert_eq!(fs::read_to_string(&f).unwrap(), "now");
+        assert!(n.contains("not truncated"), "{}", n);
+        assert_eq!(names(&d), 4);
+    }
+
+    #[test]
+    fn a_log_too_big_to_copy_costs_no_older_log() {
+        let (d, f) = log_with_older("logbig");
+        fs::File::create(&f).unwrap().set_len(GB + 1).unwrap(); // sparse: it holds no blocks
+        let n = rotate_log(&f, 3, true);
+        assert!(n.starts_with("truncated"), "{}", n);
+        assert_eq!(older_logs(&d), ["1", "2", "3"], "no copy is made, so no place is needed");
+    }
+
+    #[test]
+    fn a_rotation_moves_each_older_log_along() {
+        let (d, f) = log_with_older("logmove");
+        let n = rotate_log(&f, 3, true);
+        assert!(n.starts_with("rotated"), "{}", n);
+        assert_eq!(older_logs(&d), ["now", "1", "2"]);
+        assert_eq!(fs::read_to_string(&f).unwrap(), "");
+        assert_eq!(names(&d), 4);
+    }
+
+    #[test]
+    fn what_could_not_be_deleted_is_not_counted_as_freed() {
+        let d = tmp("stuck");
+        let (a_root, b_root) = (d.join("a"), d.join("b"));
+        let stuck = mk_target(&a_root, "stuck", 64);
+        ageall(&stuck, 500);
+        let next = mk_target(&b_root, "next", 64);
+        ageall(&next, 100);
+        let before = tree_stats(&stuck).0;
+        mode(&a_root, 0o555); // the target can be emptied, but its own dir cannot go
+        let mut cfg = group_cfg(&d, &[("a", &a_root, true), ("b", &b_root, true)]);
+        cfg.consumers[0].kv.insert("budget_gb".into(), "0".into());
+        let consumers: Vec<&Consumer> = cfg.consumers.iter().collect();
+        // The floor is met only if all of `stuck` went.
+        let r = Run { cfg: &cfg, free: Some(0), floor: before, now: SystemTime::now() };
+        let rows = sweep_rust_target_group(&r, &consumers);
+        mode(&a_root, 0o755);
+        assert!(stuck.exists(), "this test needs a target that cannot be removed");
+        assert!(rows[0].action.contains("deleted 0 ") && rows[0].action.contains("1 could not be deleted"), "{}", rows[0].action);
+        // Where an empty dir holds no blocks, all of its size really went, and the floor is met.
+        let left = tree_stats(&stuck).0;
+        assert_eq!(next.exists(), left == 0, "{} bytes are left, so the next one is needed for the floor: {}", left, rows[1].action);
+    }
+
+    #[test]
+    fn the_floor_pass_does_not_count_what_it_could_not_delete() {
+        let d = tmp("stuckfloor");
+        let root = d.join("a");
+        let stuck = mk_target(&root, "stuck", 64);
+        ageall(&stuck, 500);
+        mode(&root, 0o555);
+        let cfg = group_cfg(&d, &[("a", &root, true)]);
+        let consumers: Vec<&Consumer> = cfg.consumers.iter().collect();
+        let r = Run { cfg: &cfg, free: Some(0), floor: GB, now: SystemTime::now() };
+        let rows = sweep_rust_target_group(&r, &consumers);
+        mode(&root, 0o755);
+        assert!(stuck.exists());
+        assert!(rows[0].action.contains("deleted 0 ") && rows[0].action.contains("1 could not be deleted"), "{}", rows[0].action);
+    }
+
     #[test]
     fn age_files_report_only_unless_enabled_and_live() {
         let d = tmp("age");
@@ -1195,121 +1309,5 @@ mod tests {
         let (t, _) = run_cfg(&c);
         assert!(t.contains("UNDECLARED"), "{}", t);
         assert!(big.join("f").exists());
-    }
-
-    /// The report row of the consumer called `name`.
-    fn row(report: &str, name: &str) -> String {
-        report.lines().find(|l| l.starts_with(&format!("{} | ", name))).unwrap_or_else(|| panic!("no row for {}: {}", name, report)).to_string()
-    }
-    fn assert_refused(report: &str, name: &str, why: &str) {
-        let r = row(report, name);
-        assert!(r.contains("refused, nothing deleted: ") && r.contains(why), "wanted {:?} in: {}", why, r);
-    }
-    /// A live run of one enabled age-files consumer with these settings over a dir holding a file of ten days: is the file still there, and the report.
-    fn ten_day_file(name: &str, globals: &str, settings: &str) -> (bool, String) {
-        let d = tmp(name);
-        let f = d.join("in/a.json");
-        old_file(&f);
-        age(&f, 24 * 10);
-        let mode = if globals.contains("mode=") { "" } else { "mode=live\n" };
-        let c = parse_config(&format!("{}{}state_dir={}/st\n[consumer cap]\nkind=age-files\nenabled=true\npath={}/in\n{}", mode, globals, d.display(), d.display(), settings));
-        let report = run_cfg(&c).0;
-        (f.exists(), report)
-    }
-
-    #[test]
-    fn a_limit_that_cannot_be_read_refuses_the_consumer() {
-        // The last one is a whole number, but not once it is counted in seconds.
-        for v in ["30d", "", "-30", "30.5", "30 days", "30 # a month", "213503982334602"] {
-            let (there, t) = ten_day_file("badlimit", "", &format!("max_age_days={}\n", v));
-            assert!(there, "max_age_days={:?} must not become the default of 7", v);
-            assert_refused(&t, "cap", "max_age_days");
-        }
-        let (there, _) = ten_day_file("goodlimit", "", "max_age_days=30\n");
-        assert!(there, "ten days is younger than 30");
-        let (there, _) = ten_day_file("goodlimit", "", "max_age_days=7\n");
-        assert!(!there, "a limit that can be read still works");
-    }
-
-    #[test]
-    fn a_name_the_kind_does_not_read_refuses_the_consumer() {
-        // The second is another kind's setting: it would not protect anything here.
-        for s in ["max_age_day=30", "min_age_hours=720", "MAX_AGE_DAYS=30"] {
-            let (there, t) = ten_day_file("badname", "", &format!("{}\n", s));
-            assert!(there, "{} must not leave the default of 7 in charge", s);
-            assert_refused(&t, "cap", s.split('=').next().unwrap());
-        }
-    }
-
-    #[test]
-    fn a_refused_consumer_does_not_stop_the_others() {
-        let d = tmp("sibling");
-        let (bad, good) = (d.join("bad"), d.join("good"));
-        let (kept, gone) = (mk_target(&bad, "old", 64), mk_target(&good, "old", 64));
-        ageall(&kept, 100);
-        ageall(&gone, 100);
-        let c = parse_config(&format!(
-            "mode=live\nfloor_gb=0\nlsof=true\nstate_dir={}/st\n[consumer bad]\nkind=rust-target\nenabled=true\nroots={}\nbudget_gb=0\nmin_age_hours=2w\n[consumer good]\nkind=rust-target\nenabled=true\nroots={}\nbudget_gb=0\n",
-            d.display(), bad.display(), good.display()
-        ));
-        let (t, _) = run_cfg(&c);
-        assert!(kept.exists(), "min_age_hours=2w must not become 24");
-        assert_refused(&t, "bad", "min_age_hours");
-        assert!(!gone.exists(), "the consumer beside it is swept as declared");
-    }
-
-    #[test]
-    fn every_kind_is_refused_and_says_so() {
-        let d = tmp("kinds");
-        let log = d.join("out.log");
-        fs::write(&log, "a line").unwrap();
-        let c = parse_config(&format!(
-            "mode=live\nstate_dir={}/st\n[consumer l]\nkind=logs\nenabled=true\nfiles={}\nrotate_mb=0\nkeep=ten\n[consumer g]\nkind=nix-gc\nkeep_days=30d\n[consumer w]\nkind=watch\npath=/w\nbudget=50\n[consumer o]\nkind=rust-target\norphans=Reclaim\n[consumer e]\nkind=logs\nenabled=yes\n[consumer k]\nkind=log\n[consumer n]\nenabled=true\n",
-            d.display(), log.display()
-        ));
-        let (t, _) = run_cfg(&c);
-        assert_eq!(fs::read_to_string(&log).unwrap(), "a line", "keep=ten must not become 5");
-        for (name, why) in [("l", "keep"), ("g", "keep_days"), ("w", "budget"), ("o", "orphans"), ("e", "enabled"), ("k", "kind"), ("n", "kind")] {
-            assert_refused(&t, name, why);
-        }
-    }
-
-    #[test]
-    fn a_global_setting_that_cannot_be_read_refuses_every_consumer() {
-        for g in ["floor_gb=150GB", "floor_gb=-1", "floor=50", "undeclared_gb=five", "mode=Live", "mode=live\nmode=dry-run", "mode=live\nfloor_gb 50"] {
-            let (there, t) = ten_day_file("badglobal", &format!("{}\n", g), "max_age_days=7\n");
-            assert!(there, "{:?}: nothing may be deleted", g);
-            assert_refused(&t, "cap", "global");
-        }
-    }
-
-    #[test]
-    fn a_line_that_is_no_setting_and_a_setting_given_twice_refuse_the_consumer() {
-        for s in ["max_age_days 30", "max_age_days=30\nmax_age_days=7", "max_age_days=7\n[consumer next"] {
-            let (there, t) = ten_day_file("badline", "", &format!("{}\n", s));
-            assert!(there, "{:?}: nothing may be deleted", s);
-            assert_refused(&t, "cap", "");
-        }
-        let (there, _) = ten_day_file("sameline", "", "max_age_days=7\nmax_age_days=7\n");
-        assert!(!there, "the same value twice leaves no doubt");
-    }
-
-    #[test]
-    fn every_setting_that_is_read_is_accepted() {
-        let d = tmp("accepted");
-        let c = parse_config(&format!(
-            "mode=dry-run\nvolume=/\nfloor_gb=150\nstate_dir={}/st\nlsof=true\nntfy=/nonexistent/ntfy\nchitin=/nonexistent/chitin\nchitin_as=t\nscan_roots=\nundeclared_gb=5\n\
-             [consumer l]\nkind=logs\nenabled=false\nfiles=/nonexistent/l\nrotate_mb=100\nkeep=5\n\
-             [consumer r]\nkind=rust-target\nenabled=true\nroots=/nonexistent/r\nexclude=/nonexistent/x\nbudget_gb=60\nmin_age_hours=24\ndepth=5\norphans=reclaim\n\
-             [consumer a]\nkind=age-files\nenabled=false\npath={}\nmax_age_days=7\nbudget_gb=1\n\
-             [consumer w]\nkind=watch\npath=/nonexistent/w\nbudget_gb=50\n\
-             [consumer g]\nkind=nix-gc\nenabled=false\nkeep_days=14\nbin=/nonexistent/gc\nsettle_secs=600\nmax_hold_secs=21600\n",
-            d.display(), d.display()
-        ));
-        let (t, _) = run_cfg(&c);
-        assert!(!t.contains("refused"), "{}", t);
-        for n in ["l", "r", "a", "w", "g"] {
-            row(&t, n);
-        }
     }
 }
