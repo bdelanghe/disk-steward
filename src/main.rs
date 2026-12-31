@@ -19,6 +19,8 @@ const MB: u64 = 1024 * 1024;
 struct Consumer {
     name: String,
     kv: BTreeMap<String, String>,
+    /// What `parse_config` could not take as a setting (see `faults`).
+    unread: Vec<String>,
 }
 
 impl Consumer {
@@ -42,6 +44,8 @@ impl Consumer {
 struct Config {
     global: BTreeMap<String, String>,
     consumers: Vec<Consumer>,
+    /// As `Consumer::unread`, for the lines above the first consumer.
+    unread: Vec<String>,
 }
 
 impl Config {
@@ -56,7 +60,75 @@ impl Config {
     }
 }
 
-/// `key=value` lines; `[consumer NAME]` opens a consumer; `#` comments. Unknown keys are kept, never fatal.
+/// What a setting takes.
+enum Takes {
+    Text,
+    /// A whole number, which this program multiplies by the given unit: the product has to fit too, or it would wrap to a small one.
+    Whole(u64),
+    OneOf(&'static [&'static str]),
+}
+use Takes::{OneOf, Text, Whole};
+
+const GLOBALS: &[(&str, Takes)] = &[
+    ("mode", OneOf(&["live", "dry-run"])), ("volume", Text), ("floor_gb", Whole(GB)), ("state_dir", Text), ("lsof", Text), ("ntfy", Text),
+    ("chitin", Text), ("chitin_as", Text), ("scan_roots", Text), ("undeclared_gb", Whole(GB)),
+];
+
+/// Every setting a kind reads, beside `kind` and `enabled`. None: there is no such kind. A setting that the code starts to read is added
+/// here, or its consumer is refused.
+fn settings_of(kind: &str) -> Option<&'static [(&'static str, Takes)]> {
+    let own: &'static [(&'static str, Takes)] = match kind {
+        "logs" => &[("files", Text), ("rotate_mb", Whole(MB)), ("keep", Whole(1))],
+        "rust-target" => &[
+            ("roots", Text), ("exclude", Text), ("budget_gb", Whole(GB)), ("min_age_hours", Whole(3600)), ("depth", Whole(1)), ("orphans", OneOf(&["reclaim"])),
+        ],
+        "age-files" => &[("path", Text), ("max_age_days", Whole(86400)), ("budget_gb", Whole(GB))],
+        "watch" => &[("path", Text), ("budget_gb", Whole(GB))],
+        "nix-gc" => &[("keep_days", Whole(1)), ("bin", Text), ("settle_secs", Whole(1)), ("max_hold_secs", Whole(1))],
+        _ => return None,
+    };
+    Some(own)
+}
+
+fn fault(k: &str, v: &str, takes: &Takes) -> Option<String> {
+    match takes {
+        Text => None,
+        Whole(unit) => match v.parse::<u64>() {
+            Ok(n) if n.checked_mul(*unit).is_some() => None,
+            Ok(_) => Some(format!("{}={} is too big", k, v)),
+            Err(_) => Some(format!("{}={} is not a whole number", k, v)),
+        },
+        OneOf(words) if words.contains(&v) => None,
+        OneOf(words) => Some(format!("{}={} is not {}", k, v, words.join(" or "))),
+    }
+}
+
+fn faults(kv: &BTreeMap<String, String>, unread: &[String], known: &[&[(&str, Takes)]]) -> Vec<String> {
+    let mut out = unread.to_vec();
+    for (k, v) in kv {
+        match known.iter().flat_map(|s| s.iter()).find(|(name, _)| name == k) {
+            Some((_, takes)) => out.extend(fault(k, v, takes)),
+            None => out.push(format!("{} is not a setting it knows", k)),
+        }
+    }
+    out
+}
+
+/// Why nothing of this consumer may be deleted, if so. A default in place of a limit that was written down but cannot be read, or whose
+/// name is misspelt, can delete what the limit was to keep, so the consumer is refused and its row says why. A name that a newer version
+/// may know looks the same from here and is refused too. A fault in a global setting refuses every consumer.
+fn refusal(cfg: &Config, c: &Consumer) -> Option<String> {
+    let mut why: Vec<String> = faults(&cfg.global, &cfg.unread, &[GLOBALS]).into_iter().map(|f| format!("global: {}", f)).collect();
+    let kind = c.s("kind").unwrap_or("");
+    match settings_of(kind) {
+        Some(own) => why.extend(faults(&c.kv, &c.unread, &[&[("kind", Text), ("enabled", OneOf(&["true", "false"]))], own])),
+        None => why.push(format!("kind={} is not a kind it knows", kind)),
+    }
+    if why.is_empty() { None } else { Some(why.join(", ")) }
+}
+
+/// `key=value` lines; `[consumer NAME]` opens a consumer; `#` comments. A line that is none of these, and a key given again with another
+/// value, are kept in `unread`: `refusal` acts on them, and on keys and values that are not known.
 fn parse_config(text: &str) -> Config {
     let mut c = Config::default();
     for raw in text.lines() {
@@ -65,20 +137,22 @@ fn parse_config(text: &str) -> Config {
             continue;
         }
         if let Some(rest) = line.strip_prefix("[consumer ").and_then(|r| r.strip_suffix(']')) {
-            c.consumers.push(Consumer { name: rest.trim().to_string(), kv: BTreeMap::new() });
+            c.consumers.push(Consumer { name: rest.trim().to_string(), ..Default::default() });
             continue;
         }
-        if let Some((k, v)) = line.split_once('=') {
-            let (k, v) = (k.trim().to_string(), v.trim().to_string());
-            match c.consumers.last_mut() {
-                Some(cons) => {
-                    cons.kv.insert(k, v);
-                }
-                None => {
-                    c.global.insert(k, v);
-                }
-            }
+        let (kv, unread) = match c.consumers.last_mut() {
+            Some(cons) => (&mut cons.kv, &mut cons.unread),
+            None => (&mut c.global, &mut c.unread),
+        };
+        let Some((k, v)) = line.split_once('=') else {
+            unread.push(format!("cannot read the line {:?}", line));
+            continue;
+        };
+        let (k, v) = (k.trim().to_string(), v.trim().to_string());
+        if kv.get(&k).map_or(false, |old| *old != v) {
+            unread.push(format!("{} is given twice", k));
         }
+        kv.insert(k, v);
     }
     c
 }
@@ -593,7 +667,7 @@ fn json_esc(s: &str) -> String {
 }
 
 fn json(free: Option<u64>, floor: u64, live: bool, rows: &[Row], und: &[(String, u64)], now: u64) -> String {
-    let r: Vec<String> = rows.iter().map(|r| format!("{{\"name\":\"{}\",\"kind\":\"{}\",\"enabled\":{},\"size_bytes\":{},\"budget_bytes\":{},\"action\":\"{}\"}}", json_esc(&r.name), r.kind, r.enabled, r.size, r.budget, json_esc(&r.action))).collect();
+    let r: Vec<String> = rows.iter().map(|r| format!("{{\"name\":\"{}\",\"kind\":\"{}\",\"enabled\":{},\"size_bytes\":{},\"budget_bytes\":{},\"action\":\"{}\"}}", json_esc(&r.name), json_esc(&r.kind), r.enabled, r.size, r.budget, json_esc(&r.action))).collect();
     let u: Vec<String> = und.iter().map(|(p, b)| format!("{{\"path\":\"{}\",\"size_bytes\":{}}}", json_esc(p), b)).collect();
     format!("{{\"at\":{},\"mode\":\"{}\",\"free_bytes\":{},\"floor_bytes\":{},\"below_floor\":{},\"consumers\":[{}],\"undeclared\":[{}]}}\n", now, if live { "live" } else { "dry-run" }, free.map_or("null".to_string(), |f| f.to_string()), floor, free.map_or("null".to_string(), |f| (f < floor).to_string()), r.join(","), u.join(","))
 }
@@ -606,15 +680,23 @@ fn run_cfg(cfg: &Config) -> (String, bool) {
     let r = Run { cfg, free: free0, floor, now };
     let order = ["logs", "rust-target", "age-files", "watch", "nix-gc"];
     let mut rows = Vec::new();
+    // Refused consumers are set aside before anything is swept: they get a row, and nothing below ever sees them.
+    let mut sound: Vec<&Consumer> = Vec::new();
+    for c in &cfg.consumers {
+        match refusal(cfg, c) {
+            Some(why) => rows.push(Row { name: c.name.clone(), kind: c.s("kind").unwrap_or("").into(), enabled: c.enabled(), size: 0, budget: 0, action: format!("refused, nothing deleted: {}", why) }),
+            None => sound.push(c),
+        }
+    }
     for kind in order {
         if kind == "rust-target" {
             // All rust-target consumers are reclaimed as one group: a per-consumer budget trim first, then,
             // only if still below the floor, one oldest-first pass across every consumer together.
-            let group: Vec<&Consumer> = cfg.consumers.iter().filter(|c| c.s("kind") == Some(kind)).collect();
+            let group: Vec<&Consumer> = sound.iter().copied().filter(|c| c.s("kind") == Some(kind)).collect();
             rows.extend(sweep_rust_target_group(&r, &group));
             continue;
         }
-        for c in cfg.consumers.iter().filter(|c| c.s("kind") == Some(kind)) {
+        for c in sound.iter().copied().filter(|c| c.s("kind") == Some(kind)) {
             rows.push(match kind {
                 "logs" => sweep_logs(&r, c),
                 "age-files" => sweep_age(&r, c),
