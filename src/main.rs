@@ -272,6 +272,15 @@ fn remove_tree(p: &Path) -> std::io::Result<()> {
     fs::remove_dir_all(p)
 }
 
+/// Deletes the tree `p`, which held `held` bytes: is it gone, and how many of those bytes really went. A tree that could not be removed
+/// may still have lost a part.
+fn remove_counted(p: &Path, held: u64) -> (bool, u64) {
+    if remove_tree(p).is_ok() {
+        return (true, held);
+    }
+    (false, held.saturating_sub(tree_stats(p).0))
+}
+
 /// Cargo target dirs under `root` (depth-limited; a found target is not descended into). Never returns a dir holding a `.git`.
 fn find_targets(root: &Path, depth: u32, exclude: &[String], out: &mut Vec<PathBuf>) {
     if depth == 0 {
@@ -333,29 +342,45 @@ struct Row {
     action: String,
 }
 
-/// Rotate `path` copy-truncate style (the writer keeps its fd). `.1` is newest, `.keep` is dropped.
+/// Rotate `path` copy-truncate style (the writer keeps its fd). `.1` is newest, `.keep` is dropped: it is written over by the one before
+/// it, and only once the new copy is whole. Whatever fails before that leaves every older log and the log itself as they were.
 fn rotate_log(path: &Path, keep: u64, live: bool) -> String {
     let size = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     if !live {
         return format!("would rotate {} MB", size / MB);
     }
-    let name = path.file_name().unwrap().to_string_lossy().to_string();
-    let sib = |i: u64| path.with_file_name(format!("{}.{}", name, i));
-    let _ = fs::remove_file(sib(keep));
-    for i in (1..keep).rev() {
-        let _ = fs::rename(sib(i), sib(i + 1));
-    }
-    // A giant file (>1 GB) is truncated without a copy: copying it would need as much free space as it holds.
+    // Opened for writing first: a log that cannot be truncated would be copied again on every run, each time pushing an older one out.
+    let log = match fs::OpenOptions::new().write(true).open(path) {
+        Ok(f) => f,
+        Err(e) => return format!("truncate failed: {}", e),
+    };
+    // A giant file (>1 GB) is truncated without a copy: copying it would need as much free space as it holds. The older logs stay in place.
     if size > GB {
-        return match fs::OpenOptions::new().write(true).truncate(true).open(path) {
+        return match log.set_len(0) {
             Ok(_) => format!("truncated {} MB (too big to keep a copy)", size / MB),
             Err(e) => format!("truncate failed: {}", e),
         };
     }
-    if fs::copy(path, sib(1)).is_err() {
-        return "copy failed, not truncated".to_string();
+    let name = path.file_name().unwrap().to_string_lossy().to_string();
+    let sib = |i: u64| path.with_file_name(format!("{}.{}", name, i));
+    let copy = path.with_file_name(format!("{}.disk-steward-copy", name));
+    if let Err(e) = fs::copy(path, &copy) {
+        let _ = fs::remove_file(&copy);
+        return format!("copy failed, not truncated: {}", e);
     }
-    match fs::OpenOptions::new().write(true).truncate(true).open(path) {
+    for i in (0..keep).rev() {
+        let from = if i == 0 { copy.clone() } else { sib(i) };
+        match fs::rename(&from, sib(i + 1)) {
+            Ok(_) => {}
+            Err(e) if i > 0 && e.kind() == std::io::ErrorKind::NotFound => {}
+            // Going on would write the next one over the log that could not move.
+            Err(e) => {
+                let _ = fs::remove_file(&copy);
+                return format!("{} could not be moved, not truncated: {}", from.file_name().unwrap().to_string_lossy(), e);
+            }
+        }
+    }
+    match log.set_len(0) {
         Ok(_) => format!("rotated {} MB", size / MB),
         Err(e) => format!("truncate failed: {}", e),
     }
@@ -378,7 +403,10 @@ struct TargetGroup<'c> {
     /// Oldest-first, already past the age/lsof filters: still-deletable candidates after phase 1 (budget-only trim).
     leftover: Vec<(PathBuf, u64, SystemTime)>,
     done: usize,
+    /// Live: the bytes that really went, so the floor pass never stops on space that is still taken. Dry run: what would go.
     freed: u64,
+    /// Live: how many it tried to delete and could not.
+    stuck: usize,
     /// How many of `done` were Bazel output bases whose workspace is gone (taken whatever the budget said).
     orphans: usize,
 }
@@ -422,19 +450,20 @@ fn budget_trim<'c>(r: &Run, c: &'c Consumer) -> TargetGroup<'c> {
         }
     }
     let live_here = r.cfg.live() && c.enabled();
-    let (mut done, mut freed, mut orphans) = (0usize, 0u64, 0usize);
+    let (mut done, mut freed, mut stuck, mut orphans) = (0usize, 0u64, 0usize, 0usize);
     for (p, b, orphan) in &take {
-        // An orphan that cannot be removed is met again on every run, so in a live run it counts only once it is really gone:
-        // counting it as freed would let the floor pass stop short each time. An item taken for the budget is counted as it
-        // always was, removed or not, so nothing changes for a consumer that does not ask for orphans.
-        if live_here && remove_tree(p).is_err() && *orphan {
+        // An item that cannot be removed is met again on every run, so in a live run it counts only once it is really gone:
+        // counting it as freed would let the floor pass stop short each time.
+        let (gone, went) = if live_here { remove_counted(p, *b) } else { (true, *b) };
+        freed += went;
+        if !gone {
+            stuck += 1;
             continue;
         }
         done += 1;
-        freed += b;
         orphans += *orphan as usize;
     }
-    TargetGroup { c, budget, found: found_n, total, leftover, done, freed, orphans }
+    TargetGroup { c, budget, found: found_n, total, leftover, done, freed, stuck, orphans }
 }
 
 /// Phase 2: ONLY if free space is still projected below the floor after every consumer's own budget trim,
@@ -471,24 +500,23 @@ fn sweep_rust_target_group(r: &Run, consumers: &[&Consumer]) -> Vec<Row> {
                 break;
             }
             let g = &mut groups[*gi];
-            if r.cfg.live() {
-                if remove_tree(p).is_err() {
-                    continue;
-                }
-            }
-            g.done += 1;
-            g.freed += b;
-            freed_running += b;
+            let (gone, went) = if r.cfg.live() { remove_counted(p, *b) } else { (true, *b) };
+            g.freed += went;
+            freed_running += went;
+            if gone { g.done += 1 } else { g.stuck += 1 }
         }
     }
     groups.into_iter().enumerate().map(|(gi, g)| {
-        let over = g.total > g.budget || g.done > 0;
+        let over = g.total > g.budget || g.done > 0 || g.stuck > 0;
         let mut action = if !over {
             format!("{} targets", g.found)
         } else {
             let verb = if r.cfg.live() && g.c.enabled() { "deleted" } else { "would delete" };
             format!("{} targets; {} {} ({} GB)", g.found, verb, g.done, gb(g.freed))
         };
+        if g.stuck > 0 {
+            action.push_str(&format!("; {} could not be deleted", g.stuck));
+        }
         if g.orphans > 0 {
             action.push_str(&format!("; {} of them Bazel output bases whose workspace is gone", g.orphans));
         }
@@ -1137,6 +1165,120 @@ mod tests {
         }
         assert!(d.join("out.log.1").exists() && d.join("out.log.2").exists() && d.join("out.log.3").exists());
         assert!(!d.join("out.log.4").exists(), "keep=3 means no .4");
+    }
+
+    /// `out.log` with three older logs beside it, which say "1", "2" and "3".
+    fn log_with_older(name: &str) -> (PathBuf, PathBuf) {
+        let d = tmp(name);
+        let f = d.join("out.log");
+        fs::write(&f, "now").unwrap();
+        for i in ["1", "2", "3"] {
+            fs::write(d.join(format!("out.log.{}", i)), i).unwrap();
+        }
+        (d, f)
+    }
+    fn mode(p: &Path, m: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(p, fs::Permissions::from_mode(m)).unwrap();
+    }
+    fn older_logs(d: &Path) -> Vec<String> {
+        ["1", "2", "3"].iter().map(|i| fs::read_to_string(d.join(format!("out.log.{}", i))).unwrap_or_else(|_| "lost".into())).collect()
+    }
+    fn names(d: &Path) -> usize {
+        fs::read_dir(d).unwrap().count()
+    }
+
+    #[test]
+    fn a_log_that_cannot_be_copied_costs_no_older_log() {
+        let (d, f) = log_with_older("logcopy");
+        mode(&f, 0o200); // may be written, not read: the copy fails
+        let n = rotate_log(&f, 3, true);
+        mode(&f, 0o600);
+        assert_eq!(older_logs(&d), ["1", "2", "3"], "{}", n);
+        assert_eq!(fs::read_to_string(&f).unwrap(), "now");
+        assert!(n.contains("not truncated"), "{}", n);
+        assert_eq!(names(&d), 4, "no half copy is left behind");
+    }
+
+    #[test]
+    fn a_log_that_cannot_be_truncated_costs_no_older_log() {
+        let (d, f) = log_with_older("logtrunc");
+        mode(&f, 0o400); // each run would push one older log out and copy the same lines again
+        let n = rotate_log(&f, 3, true);
+        assert_eq!(older_logs(&d), ["1", "2", "3"], "{}", n);
+        assert!(n.starts_with("truncate failed"), "{}", n);
+        assert_eq!(names(&d), 4);
+    }
+
+    #[test]
+    fn an_older_log_that_cannot_move_is_not_written_over() {
+        let (d, f) = log_with_older("logstuck");
+        fs::remove_file(d.join("out.log.3")).unwrap();
+        fs::create_dir_all(d.join("out.log.3/in-the-way")).unwrap(); // .2 cannot take this name
+        let n = rotate_log(&f, 3, true);
+        assert_eq!(older_logs(&d)[..2], ["1", "2"], "{}", n);
+        assert_eq!(fs::read_to_string(&f).unwrap(), "now");
+        assert!(n.contains("not truncated"), "{}", n);
+        assert_eq!(names(&d), 4);
+    }
+
+    #[test]
+    fn a_log_too_big_to_copy_costs_no_older_log() {
+        let (d, f) = log_with_older("logbig");
+        fs::File::create(&f).unwrap().set_len(GB + 1).unwrap(); // sparse: it holds no blocks
+        let n = rotate_log(&f, 3, true);
+        assert!(n.starts_with("truncated"), "{}", n);
+        assert_eq!(older_logs(&d), ["1", "2", "3"], "no copy is made, so no place is needed");
+    }
+
+    #[test]
+    fn a_rotation_moves_each_older_log_along() {
+        let (d, f) = log_with_older("logmove");
+        let n = rotate_log(&f, 3, true);
+        assert!(n.starts_with("rotated"), "{}", n);
+        assert_eq!(older_logs(&d), ["now", "1", "2"]);
+        assert_eq!(fs::read_to_string(&f).unwrap(), "");
+        assert_eq!(names(&d), 4);
+    }
+
+    #[test]
+    fn what_could_not_be_deleted_is_not_counted_as_freed() {
+        let d = tmp("stuck");
+        let (a_root, b_root) = (d.join("a"), d.join("b"));
+        let stuck = mk_target(&a_root, "stuck", 64);
+        ageall(&stuck, 500);
+        let next = mk_target(&b_root, "next", 64);
+        ageall(&next, 100);
+        let before = tree_stats(&stuck).0;
+        mode(&a_root, 0o555); // the target can be emptied, but its own dir cannot go
+        let mut cfg = group_cfg(&d, &[("a", &a_root, true), ("b", &b_root, true)]);
+        cfg.consumers[0].kv.insert("budget_gb".into(), "0".into());
+        let consumers: Vec<&Consumer> = cfg.consumers.iter().collect();
+        // The floor is met only if all of `stuck` went.
+        let r = Run { cfg: &cfg, free: Some(0), floor: before, now: SystemTime::now() };
+        let rows = sweep_rust_target_group(&r, &consumers);
+        mode(&a_root, 0o755);
+        assert!(stuck.exists(), "this test needs a target that cannot be removed");
+        assert!(rows[0].action.contains("deleted 0 ") && rows[0].action.contains("1 could not be deleted"), "{}", rows[0].action);
+        // Where an empty dir holds no blocks, all of its size really went, and the floor is met.
+        let left = tree_stats(&stuck).0;
+        assert_eq!(next.exists(), left == 0, "{} bytes are left, so the next one is needed for the floor: {}", left, rows[1].action);
+    }
+
+    #[test]
+    fn the_floor_pass_does_not_count_what_it_could_not_delete() {
+        let d = tmp("stuckfloor");
+        let root = d.join("a");
+        let stuck = mk_target(&root, "stuck", 64);
+        ageall(&stuck, 500);
+        mode(&root, 0o555);
+        let cfg = group_cfg(&d, &[("a", &root, true)]);
+        let consumers: Vec<&Consumer> = cfg.consumers.iter().collect();
+        let r = Run { cfg: &cfg, free: Some(0), floor: GB, now: SystemTime::now() };
+        let rows = sweep_rust_target_group(&r, &consumers);
+        mode(&root, 0o755);
+        assert!(stuck.exists());
+        assert!(rows[0].action.contains("deleted 0 ") && rows[0].action.contains("1 could not be deleted"), "{}", rows[0].action);
     }
 
     #[test]
