@@ -198,6 +198,15 @@ fn remove_tree(p: &Path) -> std::io::Result<()> {
     fs::remove_dir_all(p)
 }
 
+/// Deletes the tree `p`, which held `held` bytes: is it gone, and how many of those bytes really went. A tree that could not be removed
+/// may still have lost a part.
+fn remove_counted(p: &Path, held: u64) -> (bool, u64) {
+    if remove_tree(p).is_ok() {
+        return (true, held);
+    }
+    (false, held.saturating_sub(tree_stats(p).0))
+}
+
 /// Cargo target dirs under `root` (depth-limited; a found target is not descended into). Never returns a dir holding a `.git`.
 fn find_targets(root: &Path, depth: u32, exclude: &[String], out: &mut Vec<PathBuf>) {
     if depth == 0 {
@@ -259,29 +268,45 @@ struct Row {
     action: String,
 }
 
-/// Rotate `path` copy-truncate style (the writer keeps its fd). `.1` is newest, `.keep` is dropped.
+/// Rotate `path` copy-truncate style (the writer keeps its fd). `.1` is newest, `.keep` is dropped: it is written over by the one before
+/// it, and only once the new copy is whole. Whatever fails before that leaves every older log and the log itself as they were.
 fn rotate_log(path: &Path, keep: u64, live: bool) -> String {
     let size = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     if !live {
         return format!("would rotate {} MB", size / MB);
     }
-    let name = path.file_name().unwrap().to_string_lossy().to_string();
-    let sib = |i: u64| path.with_file_name(format!("{}.{}", name, i));
-    let _ = fs::remove_file(sib(keep));
-    for i in (1..keep).rev() {
-        let _ = fs::rename(sib(i), sib(i + 1));
-    }
-    // A giant file (>1 GB) is truncated without a copy: copying it would need as much free space as it holds.
+    // Opened for writing first: a log that cannot be truncated would be copied again on every run, each time pushing an older one out.
+    let log = match fs::OpenOptions::new().write(true).open(path) {
+        Ok(f) => f,
+        Err(e) => return format!("truncate failed: {}", e),
+    };
+    // A giant file (>1 GB) is truncated without a copy: copying it would need as much free space as it holds. The older logs stay in place.
     if size > GB {
-        return match fs::OpenOptions::new().write(true).truncate(true).open(path) {
+        return match log.set_len(0) {
             Ok(_) => format!("truncated {} MB (too big to keep a copy)", size / MB),
             Err(e) => format!("truncate failed: {}", e),
         };
     }
-    if fs::copy(path, sib(1)).is_err() {
-        return "copy failed, not truncated".to_string();
+    let name = path.file_name().unwrap().to_string_lossy().to_string();
+    let sib = |i: u64| path.with_file_name(format!("{}.{}", name, i));
+    let copy = path.with_file_name(format!("{}.disk-steward-copy", name));
+    if let Err(e) = fs::copy(path, &copy) {
+        let _ = fs::remove_file(&copy);
+        return format!("copy failed, not truncated: {}", e);
     }
-    match fs::OpenOptions::new().write(true).truncate(true).open(path) {
+    for i in (0..keep).rev() {
+        let from = if i == 0 { copy.clone() } else { sib(i) };
+        match fs::rename(&from, sib(i + 1)) {
+            Ok(_) => {}
+            Err(e) if i > 0 && e.kind() == std::io::ErrorKind::NotFound => {}
+            // Going on would write the next one over the log that could not move.
+            Err(e) => {
+                let _ = fs::remove_file(&copy);
+                return format!("{} could not be moved, not truncated: {}", from.file_name().unwrap().to_string_lossy(), e);
+            }
+        }
+    }
+    match log.set_len(0) {
         Ok(_) => format!("rotated {} MB", size / MB),
         Err(e) => format!("truncate failed: {}", e),
     }
@@ -304,7 +329,10 @@ struct TargetGroup<'c> {
     /// Oldest-first, already past the age/lsof filters: still-deletable candidates after phase 1 (budget-only trim).
     leftover: Vec<(PathBuf, u64, SystemTime)>,
     done: usize,
+    /// Live: the bytes that really went, so the floor pass never stops on space that is still taken. Dry run: what would go.
     freed: u64,
+    /// Live: how many it tried to delete and could not.
+    stuck: usize,
     /// How many of `done` were Bazel output bases whose workspace is gone (taken whatever the budget said).
     orphans: usize,
 }
@@ -348,19 +376,20 @@ fn budget_trim<'c>(r: &Run, c: &'c Consumer) -> TargetGroup<'c> {
         }
     }
     let live_here = r.cfg.live() && c.enabled();
-    let (mut done, mut freed, mut orphans) = (0usize, 0u64, 0usize);
+    let (mut done, mut freed, mut stuck, mut orphans) = (0usize, 0u64, 0usize, 0usize);
     for (p, b, orphan) in &take {
-        // An orphan that cannot be removed is met again on every run, so in a live run it counts only once it is really gone:
-        // counting it as freed would let the floor pass stop short each time. An item taken for the budget is counted as it
-        // always was, removed or not, so nothing changes for a consumer that does not ask for orphans.
-        if live_here && remove_tree(p).is_err() && *orphan {
+        // An item that cannot be removed is met again on every run, so in a live run it counts only once it is really gone:
+        // counting it as freed would let the floor pass stop short each time.
+        let (gone, went) = if live_here { remove_counted(p, *b) } else { (true, *b) };
+        freed += went;
+        if !gone {
+            stuck += 1;
             continue;
         }
         done += 1;
-        freed += b;
         orphans += *orphan as usize;
     }
-    TargetGroup { c, budget, found: found_n, total, leftover, done, freed, orphans }
+    TargetGroup { c, budget, found: found_n, total, leftover, done, freed, stuck, orphans }
 }
 
 /// Phase 2: ONLY if free space is still projected below the floor after every consumer's own budget trim,
@@ -397,24 +426,23 @@ fn sweep_rust_target_group(r: &Run, consumers: &[&Consumer]) -> Vec<Row> {
                 break;
             }
             let g = &mut groups[*gi];
-            if r.cfg.live() {
-                if remove_tree(p).is_err() {
-                    continue;
-                }
-            }
-            g.done += 1;
-            g.freed += b;
-            freed_running += b;
+            let (gone, went) = if r.cfg.live() { remove_counted(p, *b) } else { (true, *b) };
+            g.freed += went;
+            freed_running += went;
+            if gone { g.done += 1 } else { g.stuck += 1 }
         }
     }
     groups.into_iter().enumerate().map(|(gi, g)| {
-        let over = g.total > g.budget || g.done > 0;
+        let over = g.total > g.budget || g.done > 0 || g.stuck > 0;
         let mut action = if !over {
             format!("{} targets", g.found)
         } else {
             let verb = if r.cfg.live() && g.c.enabled() { "deleted" } else { "would delete" };
             format!("{} targets; {} {} ({} GB)", g.found, verb, g.done, gb(g.freed))
         };
+        if g.stuck > 0 {
+            action.push_str(&format!("; {} could not be deleted", g.stuck));
+        }
         if g.orphans > 0 {
             action.push_str(&format!("; {} of them Bazel output bases whose workspace is gone", g.orphans));
         }
