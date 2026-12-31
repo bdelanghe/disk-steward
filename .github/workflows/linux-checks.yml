@@ -13,4 +13,12 @@ jobs:
         with:
           persist-credentials: false
       - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b # v31.11.3
-      - run: nix flake check -L
+      - shell: bash
+        run: |
+          set +e -o pipefail
+          nix flake check -L 2>&1 | tee "$RUNNER_TEMP/out"
+          code=$?
+          said=$(grep -E 'test result|\.\.\. |panicked|error(\[|:)|warning: unused|wanted|must' "$RUNNER_TEMP/out" | cut -c1-260 | head -n 120)
+          said=${said//'%'/'%25'}; said=${said//$'\n'/'%0A'}
+          echo "::notice title=tests::exit $code%0A$said"
+          exit "$code"
