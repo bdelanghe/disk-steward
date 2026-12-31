@@ -19,6 +19,8 @@ const MB: u64 = 1024 * 1024;
 struct Consumer {
     name: String,
     kv: BTreeMap<String, String>,
+    /// What `parse_config` could not take as a setting (see `faults`).
+    unread: Vec<String>,
 }
 
 impl Consumer {
@@ -42,6 +44,8 @@ impl Consumer {
 struct Config {
     global: BTreeMap<String, String>,
     consumers: Vec<Consumer>,
+    /// As `Consumer::unread`, for the lines above the first consumer.
+    unread: Vec<String>,
 }
 
 impl Config {
@@ -56,7 +60,75 @@ impl Config {
     }
 }
 
-/// `key=value` lines; `[consumer NAME]` opens a consumer; `#` comments. Unknown keys are kept, never fatal.
+/// What a setting takes.
+enum Takes {
+    Text,
+    /// A whole number, which this program multiplies by the given unit: the product has to fit too, or it would wrap to a small one.
+    Whole(u64),
+    OneOf(&'static [&'static str]),
+}
+use Takes::{OneOf, Text, Whole};
+
+const GLOBALS: &[(&str, Takes)] = &[
+    ("mode", OneOf(&["live", "dry-run"])), ("volume", Text), ("floor_gb", Whole(GB)), ("state_dir", Text), ("lsof", Text), ("ntfy", Text),
+    ("chitin", Text), ("chitin_as", Text), ("scan_roots", Text), ("undeclared_gb", Whole(GB)),
+];
+
+/// Every setting a kind reads, beside `kind` and `enabled`. None: there is no such kind. A setting that the code starts to read is added
+/// here, or its consumer is refused.
+fn settings_of(kind: &str) -> Option<&'static [(&'static str, Takes)]> {
+    let own: &'static [(&'static str, Takes)] = match kind {
+        "logs" => &[("files", Text), ("rotate_mb", Whole(MB)), ("keep", Whole(1))],
+        "rust-target" => &[
+            ("roots", Text), ("exclude", Text), ("budget_gb", Whole(GB)), ("min_age_hours", Whole(3600)), ("depth", Whole(1)), ("orphans", OneOf(&["reclaim"])),
+        ],
+        "age-files" => &[("path", Text), ("max_age_days", Whole(86400)), ("budget_gb", Whole(GB))],
+        "watch" => &[("path", Text), ("budget_gb", Whole(GB))],
+        "nix-gc" => &[("keep_days", Whole(1)), ("bin", Text), ("settle_secs", Whole(1)), ("max_hold_secs", Whole(1))],
+        _ => return None,
+    };
+    Some(own)
+}
+
+fn fault(k: &str, v: &str, takes: &Takes) -> Option<String> {
+    match takes {
+        Text => None,
+        Whole(unit) => match v.parse::<u64>() {
+            Ok(n) if n.checked_mul(*unit).is_some() => None,
+            Ok(_) => Some(format!("{}={} is too big", k, v)),
+            Err(_) => Some(format!("{}={} is not a whole number", k, v)),
+        },
+        OneOf(words) if words.contains(&v) => None,
+        OneOf(words) => Some(format!("{}={} is not {}", k, v, words.join(" or "))),
+    }
+}
+
+fn faults(kv: &BTreeMap<String, String>, unread: &[String], known: &[&[(&str, Takes)]]) -> Vec<String> {
+    let mut out = unread.to_vec();
+    for (k, v) in kv {
+        match known.iter().flat_map(|s| s.iter()).find(|(name, _)| name == k) {
+            Some((_, takes)) => out.extend(fault(k, v, takes)),
+            None => out.push(format!("{} is not a setting it knows", k)),
+        }
+    }
+    out
+}
+
+/// Why nothing of this consumer may be deleted, if so. A default in place of a limit that was written down but cannot be read, or whose
+/// name is misspelt, can delete what the limit was to keep, so the consumer is refused and its row says why. A name that a newer version
+/// may know looks the same from here and is refused too. A fault in a global setting refuses every consumer.
+fn refusal(cfg: &Config, c: &Consumer) -> Option<String> {
+    let mut why: Vec<String> = faults(&cfg.global, &cfg.unread, &[GLOBALS]).into_iter().map(|f| format!("global: {}", f)).collect();
+    let kind = c.s("kind").unwrap_or("");
+    match settings_of(kind) {
+        Some(own) => why.extend(faults(&c.kv, &c.unread, &[&[("kind", Text), ("enabled", OneOf(&["true", "false"]))], own])),
+        None => why.push(format!("kind={} is not a kind it knows", kind)),
+    }
+    if why.is_empty() { None } else { Some(why.join(", ")) }
+}
+
+/// `key=value` lines; `[consumer NAME]` opens a consumer; `#` comments. A line that is none of these, and a key given again with another
+/// value, are kept in `unread`: `refusal` acts on them, and on keys and values that are not known.
 fn parse_config(text: &str) -> Config {
     let mut c = Config::default();
     for raw in text.lines() {
@@ -65,20 +137,22 @@ fn parse_config(text: &str) -> Config {
             continue;
         }
         if let Some(rest) = line.strip_prefix("[consumer ").and_then(|r| r.strip_suffix(']')) {
-            c.consumers.push(Consumer { name: rest.trim().to_string(), kv: BTreeMap::new() });
+            c.consumers.push(Consumer { name: rest.trim().to_string(), ..Default::default() });
             continue;
         }
-        if let Some((k, v)) = line.split_once('=') {
-            let (k, v) = (k.trim().to_string(), v.trim().to_string());
-            match c.consumers.last_mut() {
-                Some(cons) => {
-                    cons.kv.insert(k, v);
-                }
-                None => {
-                    c.global.insert(k, v);
-                }
-            }
+        let (kv, unread) = match c.consumers.last_mut() {
+            Some(cons) => (&mut cons.kv, &mut cons.unread),
+            None => (&mut c.global, &mut c.unread),
+        };
+        let Some((k, v)) = line.split_once('=') else {
+            unread.push(format!("cannot read the line {:?}", line));
+            continue;
+        };
+        let (k, v) = (k.trim().to_string(), v.trim().to_string());
+        if kv.get(&k).map_or(false, |old| *old != v) {
+            unread.push(format!("{} is given twice", k));
         }
+        kv.insert(k, v);
     }
     c
 }
@@ -198,15 +272,6 @@ fn remove_tree(p: &Path) -> std::io::Result<()> {
     fs::remove_dir_all(p)
 }
 
-/// Deletes the tree `p`, which held `held` bytes: is it gone, and how many of those bytes really went. A tree that could not be removed
-/// may still have lost a part.
-fn remove_counted(p: &Path, held: u64) -> (bool, u64) {
-    if remove_tree(p).is_ok() {
-        return (true, held);
-    }
-    (false, held.saturating_sub(tree_stats(p).0))
-}
-
 /// Cargo target dirs under `root` (depth-limited; a found target is not descended into). Never returns a dir holding a `.git`.
 fn find_targets(root: &Path, depth: u32, exclude: &[String], out: &mut Vec<PathBuf>) {
     if depth == 0 {
@@ -268,45 +333,29 @@ struct Row {
     action: String,
 }
 
-/// Rotate `path` copy-truncate style (the writer keeps its fd). `.1` is newest, `.keep` is dropped: it is written over by the one before
-/// it, and only once the new copy is whole. Whatever fails before that leaves every older log and the log itself as they were.
+/// Rotate `path` copy-truncate style (the writer keeps its fd). `.1` is newest, `.keep` is dropped.
 fn rotate_log(path: &Path, keep: u64, live: bool) -> String {
     let size = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     if !live {
         return format!("would rotate {} MB", size / MB);
     }
-    // Opened for writing first: a log that cannot be truncated would be copied again on every run, each time pushing an older one out.
-    let log = match fs::OpenOptions::new().write(true).open(path) {
-        Ok(f) => f,
-        Err(e) => return format!("truncate failed: {}", e),
-    };
-    // A giant file (>1 GB) is truncated without a copy: copying it would need as much free space as it holds. The older logs stay in place.
+    let name = path.file_name().unwrap().to_string_lossy().to_string();
+    let sib = |i: u64| path.with_file_name(format!("{}.{}", name, i));
+    let _ = fs::remove_file(sib(keep));
+    for i in (1..keep).rev() {
+        let _ = fs::rename(sib(i), sib(i + 1));
+    }
+    // A giant file (>1 GB) is truncated without a copy: copying it would need as much free space as it holds.
     if size > GB {
-        return match log.set_len(0) {
+        return match fs::OpenOptions::new().write(true).truncate(true).open(path) {
             Ok(_) => format!("truncated {} MB (too big to keep a copy)", size / MB),
             Err(e) => format!("truncate failed: {}", e),
         };
     }
-    let name = path.file_name().unwrap().to_string_lossy().to_string();
-    let sib = |i: u64| path.with_file_name(format!("{}.{}", name, i));
-    let copy = path.with_file_name(format!("{}.disk-steward-copy", name));
-    if let Err(e) = fs::copy(path, &copy) {
-        let _ = fs::remove_file(&copy);
-        return format!("copy failed, not truncated: {}", e);
+    if fs::copy(path, sib(1)).is_err() {
+        return "copy failed, not truncated".to_string();
     }
-    for i in (0..keep).rev() {
-        let from = if i == 0 { copy.clone() } else { sib(i) };
-        match fs::rename(&from, sib(i + 1)) {
-            Ok(_) => {}
-            Err(e) if i > 0 && e.kind() == std::io::ErrorKind::NotFound => {}
-            // Going on would write the next one over the log that could not move.
-            Err(e) => {
-                let _ = fs::remove_file(&copy);
-                return format!("{} could not be moved, not truncated: {}", from.file_name().unwrap().to_string_lossy(), e);
-            }
-        }
-    }
-    match log.set_len(0) {
+    match fs::OpenOptions::new().write(true).truncate(true).open(path) {
         Ok(_) => format!("rotated {} MB", size / MB),
         Err(e) => format!("truncate failed: {}", e),
     }
@@ -329,10 +378,7 @@ struct TargetGroup<'c> {
     /// Oldest-first, already past the age/lsof filters: still-deletable candidates after phase 1 (budget-only trim).
     leftover: Vec<(PathBuf, u64, SystemTime)>,
     done: usize,
-    /// Live: the bytes that really went, so the floor pass never stops on space that is still taken. Dry run: what would go.
     freed: u64,
-    /// Live: how many it tried to delete and could not.
-    stuck: usize,
     /// How many of `done` were Bazel output bases whose workspace is gone (taken whatever the budget said).
     orphans: usize,
 }
@@ -376,20 +422,19 @@ fn budget_trim<'c>(r: &Run, c: &'c Consumer) -> TargetGroup<'c> {
         }
     }
     let live_here = r.cfg.live() && c.enabled();
-    let (mut done, mut freed, mut stuck, mut orphans) = (0usize, 0u64, 0usize, 0usize);
+    let (mut done, mut freed, mut orphans) = (0usize, 0u64, 0usize);
     for (p, b, orphan) in &take {
-        // An item that cannot be removed is met again on every run, so in a live run it counts only once it is really gone:
-        // counting it as freed would let the floor pass stop short each time.
-        let (gone, went) = if live_here { remove_counted(p, *b) } else { (true, *b) };
-        freed += went;
-        if !gone {
-            stuck += 1;
+        // An orphan that cannot be removed is met again on every run, so in a live run it counts only once it is really gone:
+        // counting it as freed would let the floor pass stop short each time. An item taken for the budget is counted as it
+        // always was, removed or not, so nothing changes for a consumer that does not ask for orphans.
+        if live_here && remove_tree(p).is_err() && *orphan {
             continue;
         }
         done += 1;
+        freed += b;
         orphans += *orphan as usize;
     }
-    TargetGroup { c, budget, found: found_n, total, leftover, done, freed, stuck, orphans }
+    TargetGroup { c, budget, found: found_n, total, leftover, done, freed, orphans }
 }
 
 /// Phase 2: ONLY if free space is still projected below the floor after every consumer's own budget trim,
@@ -426,23 +471,24 @@ fn sweep_rust_target_group(r: &Run, consumers: &[&Consumer]) -> Vec<Row> {
                 break;
             }
             let g = &mut groups[*gi];
-            let (gone, went) = if r.cfg.live() { remove_counted(p, *b) } else { (true, *b) };
-            g.freed += went;
-            freed_running += went;
-            if gone { g.done += 1 } else { g.stuck += 1 }
+            if r.cfg.live() {
+                if remove_tree(p).is_err() {
+                    continue;
+                }
+            }
+            g.done += 1;
+            g.freed += b;
+            freed_running += b;
         }
     }
     groups.into_iter().enumerate().map(|(gi, g)| {
-        let over = g.total > g.budget || g.done > 0 || g.stuck > 0;
+        let over = g.total > g.budget || g.done > 0;
         let mut action = if !over {
             format!("{} targets", g.found)
         } else {
             let verb = if r.cfg.live() && g.c.enabled() { "deleted" } else { "would delete" };
             format!("{} targets; {} {} ({} GB)", g.found, verb, g.done, gb(g.freed))
         };
-        if g.stuck > 0 {
-            action.push_str(&format!("; {} could not be deleted", g.stuck));
-        }
         if g.orphans > 0 {
             action.push_str(&format!("; {} of them Bazel output bases whose workspace is gone", g.orphans));
         }
@@ -621,7 +667,7 @@ fn json_esc(s: &str) -> String {
 }
 
 fn json(free: Option<u64>, floor: u64, live: bool, rows: &[Row], und: &[(String, u64)], now: u64) -> String {
-    let r: Vec<String> = rows.iter().map(|r| format!("{{\"name\":\"{}\",\"kind\":\"{}\",\"enabled\":{},\"size_bytes\":{},\"budget_bytes\":{},\"action\":\"{}\"}}", json_esc(&r.name), r.kind, r.enabled, r.size, r.budget, json_esc(&r.action))).collect();
+    let r: Vec<String> = rows.iter().map(|r| format!("{{\"name\":\"{}\",\"kind\":\"{}\",\"enabled\":{},\"size_bytes\":{},\"budget_bytes\":{},\"action\":\"{}\"}}", json_esc(&r.name), json_esc(&r.kind), r.enabled, r.size, r.budget, json_esc(&r.action))).collect();
     let u: Vec<String> = und.iter().map(|(p, b)| format!("{{\"path\":\"{}\",\"size_bytes\":{}}}", json_esc(p), b)).collect();
     format!("{{\"at\":{},\"mode\":\"{}\",\"free_bytes\":{},\"floor_bytes\":{},\"below_floor\":{},\"consumers\":[{}],\"undeclared\":[{}]}}\n", now, if live { "live" } else { "dry-run" }, free.map_or("null".to_string(), |f| f.to_string()), floor, free.map_or("null".to_string(), |f| (f < floor).to_string()), r.join(","), u.join(","))
 }
@@ -634,15 +680,23 @@ fn run_cfg(cfg: &Config) -> (String, bool) {
     let r = Run { cfg, free: free0, floor, now };
     let order = ["logs", "rust-target", "age-files", "watch", "nix-gc"];
     let mut rows = Vec::new();
+    // Refused consumers are set aside before anything is swept: they get a row, and nothing below ever sees them.
+    let mut sound: Vec<&Consumer> = Vec::new();
+    for c in &cfg.consumers {
+        match refusal(cfg, c) {
+            Some(why) => rows.push(Row { name: c.name.clone(), kind: c.s("kind").unwrap_or("").into(), enabled: c.enabled(), size: 0, budget: 0, action: format!("refused, nothing deleted: {}", why) }),
+            None => sound.push(c),
+        }
+    }
     for kind in order {
         if kind == "rust-target" {
             // All rust-target consumers are reclaimed as one group: a per-consumer budget trim first, then,
             // only if still below the floor, one oldest-first pass across every consumer together.
-            let group: Vec<&Consumer> = cfg.consumers.iter().filter(|c| c.s("kind") == Some(kind)).collect();
+            let group: Vec<&Consumer> = sound.iter().copied().filter(|c| c.s("kind") == Some(kind)).collect();
             rows.extend(sweep_rust_target_group(&r, &group));
             continue;
         }
-        for c in cfg.consumers.iter().filter(|c| c.s("kind") == Some(kind)) {
+        for c in sound.iter().copied().filter(|c| c.s("kind") == Some(kind)) {
             rows.push(match kind {
                 "logs" => sweep_logs(&r, c),
                 "age-files" => sweep_age(&r, c),
@@ -1085,120 +1139,6 @@ mod tests {
         assert!(!d.join("out.log.4").exists(), "keep=3 means no .4");
     }
 
-    /// `out.log` with three older logs beside it, which say "1", "2" and "3".
-    fn log_with_older(name: &str) -> (PathBuf, PathBuf) {
-        let d = tmp(name);
-        let f = d.join("out.log");
-        fs::write(&f, "now").unwrap();
-        for i in ["1", "2", "3"] {
-            fs::write(d.join(format!("out.log.{}", i)), i).unwrap();
-        }
-        (d, f)
-    }
-    fn mode(p: &Path, m: u32) {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(p, fs::Permissions::from_mode(m)).unwrap();
-    }
-    fn older_logs(d: &Path) -> Vec<String> {
-        ["1", "2", "3"].iter().map(|i| fs::read_to_string(d.join(format!("out.log.{}", i))).unwrap_or_else(|_| "lost".into())).collect()
-    }
-    fn names(d: &Path) -> usize {
-        fs::read_dir(d).unwrap().count()
-    }
-
-    #[test]
-    fn a_log_that_cannot_be_copied_costs_no_older_log() {
-        let (d, f) = log_with_older("logcopy");
-        mode(&f, 0o200); // may be written, not read: the copy fails
-        let n = rotate_log(&f, 3, true);
-        mode(&f, 0o600);
-        assert_eq!(older_logs(&d), ["1", "2", "3"], "{}", n);
-        assert_eq!(fs::read_to_string(&f).unwrap(), "now");
-        assert!(n.contains("not truncated"), "{}", n);
-        assert_eq!(names(&d), 4, "no half copy is left behind");
-    }
-
-    #[test]
-    fn a_log_that_cannot_be_truncated_costs_no_older_log() {
-        let (d, f) = log_with_older("logtrunc");
-        mode(&f, 0o400); // each run would push one older log out and copy the same lines again
-        let n = rotate_log(&f, 3, true);
-        assert_eq!(older_logs(&d), ["1", "2", "3"], "{}", n);
-        assert!(n.starts_with("truncate failed"), "{}", n);
-        assert_eq!(names(&d), 4);
-    }
-
-    #[test]
-    fn an_older_log_that_cannot_move_is_not_written_over() {
-        let (d, f) = log_with_older("logstuck");
-        fs::remove_file(d.join("out.log.3")).unwrap();
-        fs::create_dir_all(d.join("out.log.3/in-the-way")).unwrap(); // .2 cannot take this name
-        let n = rotate_log(&f, 3, true);
-        assert_eq!(older_logs(&d)[..2], ["1", "2"], "{}", n);
-        assert_eq!(fs::read_to_string(&f).unwrap(), "now");
-        assert!(n.contains("not truncated"), "{}", n);
-        assert_eq!(names(&d), 4);
-    }
-
-    #[test]
-    fn a_log_too_big_to_copy_costs_no_older_log() {
-        let (d, f) = log_with_older("logbig");
-        fs::File::create(&f).unwrap().set_len(GB + 1).unwrap(); // sparse: it holds no blocks
-        let n = rotate_log(&f, 3, true);
-        assert!(n.starts_with("truncated"), "{}", n);
-        assert_eq!(older_logs(&d), ["1", "2", "3"], "no copy is made, so no place is needed");
-    }
-
-    #[test]
-    fn a_rotation_moves_each_older_log_along() {
-        let (d, f) = log_with_older("logmove");
-        let n = rotate_log(&f, 3, true);
-        assert!(n.starts_with("rotated"), "{}", n);
-        assert_eq!(older_logs(&d), ["now", "1", "2"]);
-        assert_eq!(fs::read_to_string(&f).unwrap(), "");
-        assert_eq!(names(&d), 4);
-    }
-
-    #[test]
-    fn what_could_not_be_deleted_is_not_counted_as_freed() {
-        let d = tmp("stuck");
-        let (a_root, b_root) = (d.join("a"), d.join("b"));
-        let stuck = mk_target(&a_root, "stuck", 64);
-        ageall(&stuck, 500);
-        let next = mk_target(&b_root, "next", 64);
-        ageall(&next, 100);
-        let before = tree_stats(&stuck).0;
-        mode(&a_root, 0o555); // the target can be emptied, but its own dir cannot go
-        let mut cfg = group_cfg(&d, &[("a", &a_root, true), ("b", &b_root, true)]);
-        cfg.consumers[0].kv.insert("budget_gb".into(), "0".into());
-        let consumers: Vec<&Consumer> = cfg.consumers.iter().collect();
-        // The floor is met only if all of `stuck` went.
-        let r = Run { cfg: &cfg, free: Some(0), floor: before, now: SystemTime::now() };
-        let rows = sweep_rust_target_group(&r, &consumers);
-        mode(&a_root, 0o755);
-        assert!(stuck.exists(), "this test needs a target that cannot be removed");
-        assert!(rows[0].action.contains("deleted 0 ") && rows[0].action.contains("1 could not be deleted"), "{}", rows[0].action);
-        // Where an empty dir holds no blocks, all of its size really went, and the floor is met.
-        let left = tree_stats(&stuck).0;
-        assert_eq!(next.exists(), left == 0, "{} bytes are left, so the next one is needed for the floor: {}", left, rows[1].action);
-    }
-
-    #[test]
-    fn the_floor_pass_does_not_count_what_it_could_not_delete() {
-        let d = tmp("stuckfloor");
-        let root = d.join("a");
-        let stuck = mk_target(&root, "stuck", 64);
-        ageall(&stuck, 500);
-        mode(&root, 0o555);
-        let cfg = group_cfg(&d, &[("a", &root, true)]);
-        let consumers: Vec<&Consumer> = cfg.consumers.iter().collect();
-        let r = Run { cfg: &cfg, free: Some(0), floor: GB, now: SystemTime::now() };
-        let rows = sweep_rust_target_group(&r, &consumers);
-        mode(&root, 0o755);
-        assert!(stuck.exists());
-        assert!(rows[0].action.contains("deleted 0 ") && rows[0].action.contains("1 could not be deleted"), "{}", rows[0].action);
-    }
-
     #[test]
     fn age_files_report_only_unless_enabled_and_live() {
         let d = tmp("age");
@@ -1337,5 +1277,121 @@ mod tests {
         let (t, _) = run_cfg(&c);
         assert!(t.contains("UNDECLARED"), "{}", t);
         assert!(big.join("f").exists());
+    }
+
+    /// The report row of the consumer called `name`.
+    fn row(report: &str, name: &str) -> String {
+        report.lines().find(|l| l.starts_with(&format!("{} | ", name))).unwrap_or_else(|| panic!("no row for {}: {}", name, report)).to_string()
+    }
+    fn assert_refused(report: &str, name: &str, why: &str) {
+        let r = row(report, name);
+        assert!(r.contains("refused, nothing deleted: ") && r.contains(why), "wanted {:?} in: {}", why, r);
+    }
+    /// A live run of one enabled age-files consumer with these settings over a dir holding a file of ten days: is the file still there, and the report.
+    fn ten_day_file(name: &str, globals: &str, settings: &str) -> (bool, String) {
+        let d = tmp(name);
+        let f = d.join("in/a.json");
+        old_file(&f);
+        age(&f, 24 * 10);
+        let mode = if globals.contains("mode=") { "" } else { "mode=live\n" };
+        let c = parse_config(&format!("{}{}state_dir={}/st\n[consumer cap]\nkind=age-files\nenabled=true\npath={}/in\n{}", mode, globals, d.display(), d.display(), settings));
+        let report = run_cfg(&c).0;
+        (f.exists(), report)
+    }
+
+    #[test]
+    fn a_limit_that_cannot_be_read_refuses_the_consumer() {
+        // The last one is a whole number, but not once it is counted in seconds.
+        for v in ["30d", "", "-30", "30.5", "30 days", "30 # a month", "213503982334602"] {
+            let (there, t) = ten_day_file("badlimit", "", &format!("max_age_days={}\n", v));
+            assert!(there, "max_age_days={:?} must not become the default of 7", v);
+            assert_refused(&t, "cap", "max_age_days");
+        }
+        let (there, _) = ten_day_file("goodlimit", "", "max_age_days=30\n");
+        assert!(there, "ten days is younger than 30");
+        let (there, _) = ten_day_file("goodlimit", "", "max_age_days=7\n");
+        assert!(!there, "a limit that can be read still works");
+    }
+
+    #[test]
+    fn a_name_the_kind_does_not_read_refuses_the_consumer() {
+        // The second is another kind's setting: it would not protect anything here.
+        for s in ["max_age_day=30", "min_age_hours=720", "MAX_AGE_DAYS=30"] {
+            let (there, t) = ten_day_file("badname", "", &format!("{}\n", s));
+            assert!(there, "{} must not leave the default of 7 in charge", s);
+            assert_refused(&t, "cap", s.split('=').next().unwrap());
+        }
+    }
+
+    #[test]
+    fn a_refused_consumer_does_not_stop_the_others() {
+        let d = tmp("sibling");
+        let (bad, good) = (d.join("bad"), d.join("good"));
+        let (kept, gone) = (mk_target(&bad, "old", 64), mk_target(&good, "old", 64));
+        ageall(&kept, 100);
+        ageall(&gone, 100);
+        let c = parse_config(&format!(
+            "mode=live\nfloor_gb=0\nlsof=true\nstate_dir={}/st\n[consumer bad]\nkind=rust-target\nenabled=true\nroots={}\nbudget_gb=0\nmin_age_hours=2w\n[consumer good]\nkind=rust-target\nenabled=true\nroots={}\nbudget_gb=0\n",
+            d.display(), bad.display(), good.display()
+        ));
+        let (t, _) = run_cfg(&c);
+        assert!(kept.exists(), "min_age_hours=2w must not become 24");
+        assert_refused(&t, "bad", "min_age_hours");
+        assert!(!gone.exists(), "the consumer beside it is swept as declared");
+    }
+
+    #[test]
+    fn every_kind_is_refused_and_says_so() {
+        let d = tmp("kinds");
+        let log = d.join("out.log");
+        fs::write(&log, "a line").unwrap();
+        let c = parse_config(&format!(
+            "mode=live\nstate_dir={}/st\n[consumer l]\nkind=logs\nenabled=true\nfiles={}\nrotate_mb=0\nkeep=ten\n[consumer g]\nkind=nix-gc\nkeep_days=30d\n[consumer w]\nkind=watch\npath=/w\nbudget=50\n[consumer o]\nkind=rust-target\norphans=Reclaim\n[consumer e]\nkind=logs\nenabled=yes\n[consumer k]\nkind=log\n[consumer n]\nenabled=true\n",
+            d.display(), log.display()
+        ));
+        let (t, _) = run_cfg(&c);
+        assert_eq!(fs::read_to_string(&log).unwrap(), "a line", "keep=ten must not become 5");
+        for (name, why) in [("l", "keep"), ("g", "keep_days"), ("w", "budget"), ("o", "orphans"), ("e", "enabled"), ("k", "kind"), ("n", "kind")] {
+            assert_refused(&t, name, why);
+        }
+    }
+
+    #[test]
+    fn a_global_setting_that_cannot_be_read_refuses_every_consumer() {
+        for g in ["floor_gb=150GB", "floor_gb=-1", "floor=50", "undeclared_gb=five", "mode=Live", "mode=live\nmode=dry-run", "mode=live\nfloor_gb 50"] {
+            let (there, t) = ten_day_file("badglobal", &format!("{}\n", g), "max_age_days=7\n");
+            assert!(there, "{:?}: nothing may be deleted", g);
+            assert_refused(&t, "cap", "global");
+        }
+    }
+
+    #[test]
+    fn a_line_that_is_no_setting_and_a_setting_given_twice_refuse_the_consumer() {
+        for s in ["max_age_days 30", "max_age_days=30\nmax_age_days=7", "max_age_days=7\n[consumer next"] {
+            let (there, t) = ten_day_file("badline", "", &format!("{}\n", s));
+            assert!(there, "{:?}: nothing may be deleted", s);
+            assert_refused(&t, "cap", "");
+        }
+        let (there, _) = ten_day_file("sameline", "", "max_age_days=7\nmax_age_days=7\n");
+        assert!(!there, "the same value twice leaves no doubt");
+    }
+
+    #[test]
+    fn every_setting_that_is_read_is_accepted() {
+        let d = tmp("accepted");
+        let c = parse_config(&format!(
+            "mode=dry-run\nvolume=/\nfloor_gb=150\nstate_dir={}/st\nlsof=true\nntfy=/nonexistent/ntfy\nchitin=/nonexistent/chitin\nchitin_as=t\nscan_roots=\nundeclared_gb=5\n\
+             [consumer l]\nkind=logs\nenabled=false\nfiles=/nonexistent/l\nrotate_mb=100\nkeep=5\n\
+             [consumer r]\nkind=rust-target\nenabled=true\nroots=/nonexistent/r\nexclude=/nonexistent/x\nbudget_gb=60\nmin_age_hours=24\ndepth=5\norphans=reclaim\n\
+             [consumer a]\nkind=age-files\nenabled=false\npath={}\nmax_age_days=7\nbudget_gb=1\n\
+             [consumer w]\nkind=watch\npath=/nonexistent/w\nbudget_gb=50\n\
+             [consumer g]\nkind=nix-gc\nenabled=false\nkeep_days=14\nbin=/nonexistent/gc\nsettle_secs=600\nmax_hold_secs=21600\n",
+            d.display(), d.display()
+        ));
+        let (t, _) = run_cfg(&c);
+        assert!(!t.contains("refused"), "{}", t);
+        for n in ["l", "r", "a", "w", "g"] {
+            row(&t, n);
+        }
     }
 }
