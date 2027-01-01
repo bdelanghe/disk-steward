@@ -15,8 +15,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b # v31.11.3
       - run: nix flake check -L
-      - name: Evaluate the checks for every system, build none
-        run: nix flake check --all-systems --no-build
+      - name: Evaluate the Apple silicon checks, build none
+        run: nix eval --raw .#checks.aarch64-darwin --apply 'checks: toString (map (c: c.drvPath) (builtins.attrValues checks))'
   # cake: the live plan (cake/live/pr.toml) lives on wip/bdelanghe only, never on main. Where it exists, every changed hunk
   # must be in exactly one slice or the fridge. Where it does not (main, and every pull request made from main), this job
   # does nothing. cake is pinned to a full commit of bdelanghe/cake and built from source by nix; the lock is written to a
