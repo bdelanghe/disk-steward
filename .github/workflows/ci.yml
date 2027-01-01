@@ -1,6 +1,6 @@
 name: ci
-# `nix flake check` on GitHub-hosted runners. Linux always (cheap minutes while the repo is private);
-# macOS (the module-eval check, which needs launchd) only once the repo is public, where hosted minutes are free.
+# `nix flake check` on hosted Linux. Hosted Macs are not used, so the Mac checks are evaluated here and never built:
+# an assertion in the Nix code still fails, a test that runs on a Mac does not run. For those, run `nix flake check` on a Mac.
 on:
   push:
     branches: [ main, wip/bdelanghe ]
@@ -9,22 +9,15 @@ permissions:
   contents: read
 jobs:
   check:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ ubuntu-latest, macos-latest ]
-    runs-on: ${{ matrix.os }}
+    name: check (ubuntu-latest)
+    runs-on: ubuntu-latest
     steps:
-      - name: Skip macOS while private
-        id: gate
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b # v31.11.3
+      - run: nix flake check -L
+      - name: Evaluate the Apple silicon checks, build none
         run: |
-          if [ "${{ matrix.os }}" = macos-latest ] && [ "${{ github.event.repository.private }}" = true ]; then echo "skip=true" >> "$GITHUB_OUTPUT"; echo "private repo: macOS check deferred"; fi
-      - if: steps.gate.outputs.skip != 'true'
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - if: steps.gate.outputs.skip != 'true'
-        uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b # v31.11.3
-      - if: steps.gate.outputs.skip != 'true'
-        run: nix flake check -L
+          nix eval --raw .#checks.aarch64-darwin --apply 'checks: toString (map (c: c.drvPath) (builtins.attrValues checks))'
   # cake: the live plan (cake/live/pr.toml) lives on wip/bdelanghe only, never on main. Where it exists, every changed hunk
   # must be in exactly one slice or the fridge. Where it does not (main, and every pull request made from main), this job
   # does nothing. cake is pinned to a full commit of bdelanghe/cake and built from source by nix; the lock is written to a
